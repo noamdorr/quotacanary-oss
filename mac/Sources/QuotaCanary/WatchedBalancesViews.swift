@@ -116,6 +116,7 @@ struct WatchedBalanceToggles: View {
       )) {
         HStack {
           Text(row.pool.label)
+          if row.missing { Text(Copy.oldBalanceNote).font(.caption).foregroundStyle(.secondary) }
           Spacer(minLength: 8)
           Text(PoolRowView.amount(row)).foregroundStyle(.secondary).monospacedDigit()
         }

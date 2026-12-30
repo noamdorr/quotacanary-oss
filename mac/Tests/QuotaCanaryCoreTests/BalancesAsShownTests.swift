@@ -75,6 +75,21 @@ private func ids(_ lines: [BalancesAsShown.PanelLine]) -> [String] { lines.map(\
     #expect(shown.failingIDs == ["streak", "errored", "offline"])
   }
 
+  @Test func aNewerOfflineBalanceKeepsItsOwnAgeBesideAnOlderOnlineOne() throws {
+    let online = hunter("Online", searches: 900, verifications: 800)
+    var offline = hunter("Offline", searches: 900, verifications: 800)
+    let newer = checkedAt.addingTimeInterval(60)
+    offline.lastReading?.checkedAt = newer
+    let shown = BalancesAsShown(local: [online, offline], health: [
+      online.id: .ok(lastSuccess: checkedAt), offline.id: .offline(lastSuccess: newer),
+    ])
+    #expect(shown.freshness(isBusy: false) == .offline(lastGood: newer))
+    #expect(shown.panel.quietHeading == Copy.connectionsSection)
+    #expect(shown.health(of: online).isTrusted)
+    #expect(shown.health(of: offline) == .offline(lastGood: newer))
+    #expect(shown.stackItems(filter: .failing).isEmpty)
+  }
+
   @Test func attentionIsWorstFirstAndQuietIsTheRest() throws {
     let low = hunter("low", searches: 250, verifications: 800)
     let empty = hunter("empty", searches: 900, verifications: 0)

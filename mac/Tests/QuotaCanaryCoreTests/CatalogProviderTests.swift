@@ -165,15 +165,18 @@ private func read(
     #expect(try await read(e, #"{"left":5}"#).get().first?.pool.cap == nil)
   }
 
-  @Test func derivesBalanceAsLimitMinusUsedKeepingAZeroLimitAndDefaultingUsedToZero() async throws {
+  @Test func derivesBalanceOnlyWhenUsageIsKnownOrThePlanHasNoAllowance() async throws {
     let e = pool(.init(creditType: "c", label: "C", unit: .credits, limit: "cap", used: "spent"))
     let a = try await read(e, #"{"cap":1000,"spent":480}"#).get().first
     #expect(a?.balance == 520 && a?.pool.cap == 1000)
     // A reported limit of 0 is a known allowance the plan lacks: cap 0 (unavailable).
     let b = try await read(e, #"{"cap":0,"spent":0}"#).get().first
     #expect(b?.balance == 0 && b?.pool.cap == 0)
-    let c = try await read(e, #"{"cap":10}"#).get().first
-    #expect(c?.balance == 10 && c?.pool.cap == 10)
+    for body in [#"{"cap":10}"#, #"{"cap":10,"spent":null}"#, #"{"cap":10,"spent":"NaN"}"#, #"{"cap":10,"spent":true}"#] {
+      #expect(await read(e, body).error == .missingField("cap"))
+    }
+    #expect(try await read(e, #"{"cap":0}"#).get().first?.pool.cap == 0)
+    #expect(try await read(e, #"{"cap":10,"spent":"0"}"#).get().first?.balance == 10)
     #expect(await read(e, #"{"spent":3}"#).error == .missingField("cap"))
   }
 

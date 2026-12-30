@@ -29,6 +29,10 @@ public enum Tavily: HandWrittenProvider {
   public static let pools = [planPool, paygoPool]
 
   public static func read(key: String, transport: ProviderTransport) async throws -> [PoolBalance] {
+    try await readReply(key: key, transport: transport).balances
+  }
+
+  public static func readReply(key: String, transport: ProviderTransport) async throws -> ProviderReply {
     let response: HTTPResponse
     do {
       response = try await transport.get(
@@ -37,10 +41,14 @@ public enum Tavily: HandWrittenProvider {
     } catch {
       throw ProviderReadError.unreachable
     }
-    return try parse(response)
+    return try parseReply(response)
   }
 
   public static func parse(_ response: HTTPResponse) throws -> [PoolBalance] {
+    try parseReply(response).balances
+  }
+
+  public static func parseReply(_ response: HTTPResponse) throws -> ProviderReply {
     if response.status == 401 || response.status == 403 { throw ProviderReadError.keyRejected }
     if response.status == 429 { throw ProviderReadError.rateLimited }
     guard (200..<300).contains(response.status) else {
@@ -60,6 +68,18 @@ public enum Tavily: HandWrittenProvider {
     let paygo = remaining(paygoPool, usage: account?["paygo_usage"], limit: account?["paygo_limit"])
     let keyCap = remaining(keyPool, usage: keyUsage?["usage"], limit: keyUsage?["limit"])
 
+    var reply = ProviderReply(balances: [plan, paygo, keyCap].compactMap { $0 })
+    if plan == nil, let limit = ProviderJSON.finiteOrNil(account?["plan_limit"]), limit > 0 {
+      reply.unreadable[planPool.creditType] = "account.plan_usage"
+    }
+    if paygo == nil, let limit = ProviderJSON.finiteOrNil(account?["paygo_limit"]), limit > 0 {
+      reply.unreadable[paygoPool.creditType] = "account.paygo_usage"
+    }
+    if let limit = keyUsage?["limit"], !(limit is NSNull), keyCap == nil {
+      if plan == nil && paygo == nil { throw ProviderReadError.missingField("key.usage") }
+      reply.unreadable[keyPool.creditType] = "key.usage"
+    }
+
     // Pay-as-you-go with no positive limit is switched off: kept as a known
     // zero-cap allowance (never alerts), like a Hunter pool the plan lacks.
     let paygoActive = paygo.flatMap { ($0.pool.cap ?? 0) > 0 ? $0 : nil }
@@ -68,16 +88,17 @@ public enum Tavily: HandWrittenProvider {
       throw ProviderReadError.missingField("account.plan_limit")
     }
     // An inactive pay-as-you-go already reads cap 0, balance 0: unavailable.
-    return [plan, paygo, keyCap].compactMap { $0 }
+    return reply
   }
 
   /// Remaining = limit - usage, floored at zero. A missing or null limit is
   /// dropped (unknown for the plan, unlimited for a key), never a false zero.
   static func remaining(_ template: Pool, usage: Any?, limit: Any?) -> PoolBalance? {
     guard let cap = ProviderJSON.finiteOrNil(limit) else { return nil }
-    let used = ProviderJSON.finiteOrNil(usage) ?? 0
     var pool = template
     pool.cap = max(cap, 0)
-    return PoolBalance(pool: pool, balance: max(cap - used, 0))
+    if cap <= 0 { return PoolBalance(pool: pool, balance: 0) }
+    guard let remaining = ProviderJSON.remaining(limit: cap, usage: usage) else { return nil }
+    return PoolBalance(pool: pool, balance: max(remaining, 0))
   }
 }

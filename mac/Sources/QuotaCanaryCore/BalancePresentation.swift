@@ -15,9 +15,9 @@ public extension ConnectionPresentation {
   /// order, so a check that only changes amounts never reshuffles them.
   static func balances(
     _ connections: [Connection], query: String = "", filter: ConnectionFilter = .all,
-    failingIDs: Set<String> = []
+    failingIDs: Set<String> = [], missingOnly: Set<String> = []
   ) -> [PresentedBalance] {
-    filtered(connections, query: query, filter: filter, failingIDs: failingIDs).flatMap { item in
+    filtered(connections, query: query, filter: filter, failingIDs: failingIDs, missingOnly: missingOnly).flatMap { item in
       let rows = item.rows.filter { $0.status != .unavailable } + item.rows.filter { $0.status == .unavailable }
       return rows.enumerated().map { index, row in
         PresentedBalance(

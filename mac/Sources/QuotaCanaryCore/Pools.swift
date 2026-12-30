@@ -1,7 +1,7 @@
 import Foundation
 
 /// Per-pool monitoring choices. Thresholds are absolute amounts in the pool's
-/// own unit (dollars for OpenRouter, credits for Hunter), never percentages.
+/// own unit (dollars for OpenRouter, credits or requests for Hunter), never percentages.
 public struct PoolSettings: Codable, Equatable, Sendable {
   public var monitored: Bool
   public var low: Double
@@ -62,6 +62,11 @@ public struct PoolRow: Equatable, Identifiable, Sendable {
   public var mute: Mute?
   /// A timed mute ran out while this balance was still alerting.
   public var backFromMute = false
+  /// A watched pool absent from the latest response. Its value, if known,
+  /// was read at this earlier time.
+  public var missing = false
+  public var needsWarningReview = false
+  public var lastGoodAt: Date?
 
   public var id: PoolKey { key }
 
@@ -79,14 +84,23 @@ public extension Connection {
   /// The saved settings, else the provider default sized to the balance's
   /// `cap` when it has one (QUO-441). A saved setting is never touched.
   func settings(for creditType: String, cap: Double? = nil) -> PoolSettings {
-    poolSettings[creditType] ?? Thresholds.defaults(provider.defaultSettings, cap: cap)
+    if let saved = poolSettings[creditType] { return saved }
+    var defaults = Thresholds.defaults(provider.defaultSettings, cap: cap)
+    if pendingWarningReviews.contains(creditType) { defaults.monitored = false }
+    return defaults
   }
 
   /// Forgets every mute that is over and leaves no "Back from mute" marker,
   /// so a later low reading alerts as a new incident. Runs on each reading.
   mutating func dropEndedMutes(now: Date) {
     let rows = Dictionary(allPoolRows(at: now).map { ($0.key.creditType, $0) }) { first, _ in first }
-    mutes = mutes.filter { rows[$0.key].map { $0.muted || $0.backFromMute } ?? false }
+    mutes = mutes.filter { type, _ in
+      guard let row = rows[type] else {
+        // A Hunter plan change can hide a muted pool without resolving it.
+        return provider == .hunter
+      }
+      return row.muted || row.backFromMute
+    }
   }
 
   /// The watched balances (QUO-283): what the panel, stack and alerts use.
@@ -101,8 +115,20 @@ public extension Connection {
   var allPoolRows: [PoolRow] { allPoolRows(at: Date()) }
 
   func allPoolRows(at now: Date) -> [PoolRow] {
-    let reported = lastReading?.balances ?? []
-    var pools = provider.pools
+    let retained = lastReading?.missing ?? []
+    let reported = (lastReading?.balances ?? []) + retained.map(\.value)
+    let absent = missingSelections
+    var pools = hasSharedHunterCredits ? [] : provider.pools
+    let declared = Set(pools.map(\.creditType))
+    pools += absent.filter { !declared.contains($0.creditType) }
+    // An explicitly selected key can become unlimited. Keep a way back to
+    // its watch controls without treating the missing cap as an outage.
+    if provider == .tavily, watchedCreditTypes?.contains(Tavily.keyPool.creditType) == true,
+       !pools.contains(Tavily.keyPool),
+       !reported.contains(where: { $0.pool.creditType == Tavily.keyPool.creditType }) {
+      pools.append(Tavily.keyPool)
+    }
+    let dates = Dictionary(retained.filter(\.isGap).map { ($0.value.pool.creditType, $0.checkedAt) }, uniquingKeysWith: min)
     var known = Set(pools.map(\.creditType))
     var byType: [String: PoolBalance] = [:]
     for item in reported where byType[item.pool.creditType] == nil {
@@ -111,17 +137,24 @@ public extension Connection {
     }
     return pools.map { catalogPool in
       let reading = byType[catalogPool.creditType]
+      let old = dates[catalogPool.creditType]
       let settings = settings(for: catalogPool.creditType, cap: reading?.pool.cap ?? catalogPool.cap)
       let status = PoolStatus.of(reading, settings: settings)
       let (mute, back) = Mute.state(mutes[catalogPool.creditType], balance: reading?.balance, status: status, now: now)
+      var pool = reading?.pool ?? catalogPool
+      // Older saved readings and the shared catalog call both counts credits.
+      if provider == .hunter && !hasSharedHunterCredits { pool.unit = .requests }
       return PoolRow(
         key: PoolKey(connectionID: id, creditType: catalogPool.creditType),
-        pool: reading?.pool ?? catalogPool,
+        pool: pool,
         balance: reading?.balance,
         settings: settings,
         status: status,
         mute: mute,
-        backFromMute: back
+        backFromMute: back,
+        missing: old != nil || reading == nil && absent.contains(catalogPool),
+        needsWarningReview: status != .unavailable && pendingWarningReviews.contains(pool.creditType),
+        lastGoodAt: old
       )
     }
   }

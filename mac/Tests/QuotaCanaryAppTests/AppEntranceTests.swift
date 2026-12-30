@@ -1,3 +1,4 @@
+import Foundation
 @testable import QuotaCanary
 import Testing
 
@@ -11,10 +12,13 @@ import Testing
     #expect(Entrance.atLaunch(arguments: ["QuotaCanary"], hasConnections: true) == .nothing)
   }
 
-  @Test func theWindowStandsInWhenTheBirdIsMissing() {
-    #expect(Entrance.popover.resolved(statusItemFound: true) == .popover)
-    #expect(Entrance.popover.resolved(statusItemFound: false) == .stackWindow)
-    #expect(Entrance.nothing.resolved(statusItemFound: false) == .nothing)
+  @Test func statusButtonNeedsARealFrameOnOneOfTheDisplays() {
+    let screens = [NSRect(x: 0, y: 0, width: 1728, height: 1107), NSRect(x: -1280, y: 0, width: 1280, height: 800)]
+    #expect(!Entrance.placed(NSRect(x: 0, y: 0, width: 33, height: 0), on: screens))
+    #expect(!Entrance.placed(NSRect(x: 0, y: -34, width: 33, height: 34), on: screens))
+    #expect(!Entrance.inMenuBar(NSRect(x: 1014, y: 1039, width: 33, height: 34), on: screens))
+    #expect(Entrance.inMenuBar(NSRect(x: 1014, y: 1073, width: 33, height: 34), on: screens))
+    #expect(Entrance.placed(NSRect(x: -200, y: 766, width: 33, height: 34), on: screens))
   }
 
   @Test func reopeningShowsTheWindow() {

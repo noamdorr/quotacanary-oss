@@ -33,6 +33,11 @@ public enum Deepgram: HandWrittenProvider {
     let name: String
   }
 
+  static func pool(for type: String, name: String = "") -> Pool {
+    let label = name.isEmpty ? String(type.dropFirst("project:".count).prefix(8)) : name
+    return Pool(creditType: type, label: label, unit: .usd, cap: nil)
+  }
+
   public static func read(key: String, transport: ProviderTransport) async throws -> [PoolBalance] {
     let headers = ["Authorization": "Token \(key)", "Accept": "application/json"]
     let projects = try parseProjects(try await get(projectsURL, headers: headers, transport: transport))
@@ -46,10 +51,7 @@ public enum Deepgram: HandWrittenProvider {
       guard let total = try parseBalances(try await get(url, headers: headers, transport: transport)) else {
         continue  // No purchased balance on this project.
       }
-      let label = project.name.isEmpty ? String(project.id.prefix(8)) : project.name
-      balances.append(PoolBalance(
-        pool: Pool(creditType: "project:\(project.id)", label: label, unit: .usd, cap: nil), balance: total
-      ))
+      balances.append(PoolBalance(pool: pool(for: "project:\(project.id)", name: project.name), balance: total))
     }
     guard !balances.isEmpty else { throw ProviderReadError.missingField("balances") }
     return balances

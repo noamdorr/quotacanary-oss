@@ -86,6 +86,7 @@ private func launched(_ stack: StackScenario) async throws -> BalancesAsShown {
     "historyStates": .historyStates, "showcase": .showcase, "showcaseSite": .showcaseSite,
     "quietTruth": .quietTruth(alerting: false), "quietTruthAlerting": .quietTruth(alerting: true),
     "muted": .muted, "nothingMonitored": .nothingMonitored,
+    "missingBalance": .missingBalance,
     "checksStopped": .checksStopped, "failingBehindLines": .failingBehindLines,
   ]
 
@@ -93,6 +94,13 @@ private func launched(_ stack: StackScenario) async throws -> BalancesAsShown {
   @Test(arguments: fixtures.keys.sorted())
   func everyFixtureAgrees(name: String) async throws {
     expectSurfacesAgree(try await launched(Self.fixtures[name]!), name)
+  }
+
+  @Test func aPartialReplyKeepsOnlyTheLostBalanceUnderFailing() async throws {
+    let shown = try await launched(.missingBalance)
+    #expect(shown.stackItems().count == 2)
+    #expect(shown.stackItems(filter: .failing).map(\.id.creditType) == ["searches"])
+    #expect(listedRows(shown.panel.attention).map(\.key.creditType) == ["searches"])
   }
 
   /// Every check failing for a week: the bird is gold, not its calm self, and says checks stopped.

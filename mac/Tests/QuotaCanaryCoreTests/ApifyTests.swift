@@ -52,10 +52,10 @@ private func usage(_ balance: Double, cap: Double) -> PoolBalance {
     #expect(PoolStatus.of(balances[0], settings: ProviderID.apify.defaultSettings) == .empty)
   }
 
-  @Test func missingUsageIsNothingUsedYet() async throws {
+  @Test func missingUsageIsNotAFullAllowance() async {
     let body = #"{"data":{"current":{}}}"#
-    #expect(try await read([.respond(status: 200, body: me("49")), .respond(status: 200, body: body)]).0.get()
-      == [usage(49, cap: 49)])
+    #expect(await read([.respond(status: 200, body: me("49")), .respond(status: 200, body: body)]).0.error
+      == .missingField("data.current.monthlyUsageUsd"))
   }
 
   @Test func aPlanWithoutAnIncludedCreditIsAnUnexpectedResponse() async {

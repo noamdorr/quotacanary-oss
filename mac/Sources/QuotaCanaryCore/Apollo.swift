@@ -22,6 +22,10 @@ public enum Apollo: HandWrittenProvider {
     .map { Pool(creditType: $0, label: label(for: $0), unit: .credits, cap: nil) }
 
   public static func read(key: String, transport: ProviderTransport) async throws -> [PoolBalance] {
+    try await readReply(key: key, transport: transport).standaloneBalances(for: id)
+  }
+
+  public static func readReply(key: String, transport: ProviderTransport) async throws -> ProviderReply {
     let response: HTTPResponse
     do {
       response = try await transport.post(
@@ -30,10 +34,14 @@ public enum Apollo: HandWrittenProvider {
     } catch {
       throw ProviderReadError.unreachable
     }
-    return try parse(response)
+    return try parseReply(response)
   }
 
   public static func parse(_ response: HTTPResponse) throws -> [PoolBalance] {
+    try parseReply(response).standaloneBalances(for: id)
+  }
+
+  public static func parseReply(_ response: HTTPResponse) throws -> ProviderReply {
     if response.status == 401 { throw ProviderReadError.keyRejected }
     // Apollo's 403: a valid key whose scope does not include this endpoint.
     if response.status == 403 { throw ProviderReadError.keyLacksScope }
@@ -50,11 +58,20 @@ public enum Apollo: HandWrittenProvider {
     // JSON objects are unordered once parsed: catalog pools first (the panel
     // orders them anyway), then the rest by id so every read is stable.
     let catalogIDs = pools.map(\.creditType)
+    var excluded = Set<String>()
+    var unreadable: [String: String] = [:]
     var balances: [PoolBalance] = []
     for (creditType, stat) in stats {
-      if let item = balance(creditType, stat as? [String: Any], inCatalog: catalogIDs.contains(creditType)) {
+      if let item = balance(creditType, stat as? [String: Any]) {
+        if item.pool.cap == 0 && !catalogIDs.contains(creditType) {
+          excluded.insert(creditType)
+          continue
+        }
         guard balances.count < Reading.maximumBalances else { throw ProviderReadError.missingField("credit_usage_stats") }
         balances.append(item)
+      } else if catalogIDs.contains(creditType),
+                let limit = ProviderJSON.finiteOrNil((stat as? [String: Any])?["limit"]), limit > 0 {
+        unreadable[creditType] = "credit_usage_stats.\(creditType).consumed"
       }
     }
     balances.sort { left, right in
@@ -62,28 +79,29 @@ public enum Apollo: HandWrittenProvider {
       let b = catalogIDs.firstIndex(of: right.pool.creditType) ?? catalogIDs.endIndex
       return a == b ? left.pool.creditType < right.pool.creditType : a < b
     }
-    guard balances.contains(where: { $0.pool.cap != 0 }) else {
+    guard !balances.isEmpty || !excluded.isEmpty else {
       throw ProviderReadError.missingField("credit_usage_stats")
     }
-    return balances
+    return ProviderReply(balances: balances, unreadable: unreadable, excluded: excluded)
   }
 
   /// Prefers Apollo's reported `left_over`; falls back to limit - consumed only
   /// when both are present. A limit of 0 means the plan does not include the
-  /// pool: a catalog pool stays as a zero-cap allowance (never alerts), any
-  /// other is dropped, since Apollo returns every credit type it has.
-  static func balance(_ creditType: String, _ stat: [String: Any]?, inCatalog: Bool) -> PoolBalance? {
+  /// pool. Keep the distinction from an absent or unreadable pool.
+  static func balance(_ creditType: String, _ stat: [String: Any]?) -> PoolBalance? {
     guard let stat else { return nil }
     let limit = ProviderJSON.finiteOrNil(stat["limit"])
-    let unit: CreditUnit = creditType == dialerCreditType ? .minutes : .credits
-    let pool = Pool(creditType: creditType, label: label(for: creditType), unit: unit, cap: limit)
-    if limit == 0 { return inCatalog ? PoolBalance(pool: pool, balance: 0) : nil }
+    let pool = pool(for: creditType, cap: limit)
+    if limit == 0 { return PoolBalance(pool: pool, balance: 0) }
 
-    let consumed = ProviderJSON.finiteOrNil(stat["consumed"])
     let remaining = ProviderJSON.finiteOrNil(stat["left_over"])
-      ?? limit.flatMap { l in consumed.map { max(l - $0, 0) } }
+      ?? limit.flatMap { ProviderJSON.remaining(limit: $0, usage: stat["consumed"]).map { max($0, 0) } }
     guard let remaining else { return nil }
     return PoolBalance(pool: pool, balance: remaining)
+  }
+
+  static func pool(for type: String, cap: Double? = nil) -> Pool {
+    Pool(creditType: type, label: label(for: type), unit: type == dialerCreditType ? .minutes : .credits, cap: cap)
   }
 
   /// Apollo's own key, humanized, as the web does: "direct_dial_credit" is

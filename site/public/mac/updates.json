@@ -1,8 +1,9 @@
 {
-  "feedSignature" : "nJL4OLi29M1FBymSmswOQqIt06bNv2EXPmlwtI5CR9DeGWIzgobDKaFr62KMTUuj+OgmxhPkz7iV4oeuxubhBQ==",
+  "feedSignature" : "579hZKY4cAMxL81PPJ1BcPg1dM4A+35cttCn9q2Rn0alZhtQ11RBcp6OefGIOpUaULMTDk5CATjmVagIQgEkBw==",
   "minimumSystemVersion" : "26.0",
-  "sha256" : "c49b60bcc4f28b49e88e603256cd56bbf630dd6e1aec02b632bbf5f68f3ea668",
-  "signature" : "nK89BTRdNGgOusDbpoqzSGbWOSd0/1tqVgVj4flDFGmaMM1V0P76n8hipITGd5imMLvVoCJD0avvXxMR7YDbAQ==",
-  "url" : "https://quotacanary.com/mac/QuotaCanary-0.1.11.zip",
-  "version" : "0.1.11"
+  "notes" : "Adds Exa: watch your team's prepaid USD balance with an Exa service key.",
+  "sha256" : "f8803a335e93498a8fbf14a3404a7e6cca7947f3c7490328ad341f49cf2a9362",
+  "signature" : "a+qubgugU6M9V4LlgI2mScYiiSv3yP3KQKczyZ6wAcW0QQgpd+wEM2z0ym30pHqJmP5nf/V+jRgazoxHXM7kDw==",
+  "url" : "https://quotacanary.com/mac/QuotaCanary-0.1.12.zip",
+  "version" : "0.1.12"
 }

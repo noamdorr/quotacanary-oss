@@ -222,6 +222,7 @@ extension MonitorError {
       case .keyRejected: return "provider.keyRejected"
       case .httpStatus: return "provider.httpStatus"
       case .notJSON: return "provider.notJSON"
+      case .missingWatchedBalance: return "provider.missingWatchedBalance"
       case .missingField: return "provider.missingField"
       case .keyLacksScope: return "provider.keyLacksScope"
       case .reportedError, .guidance: return "provider.reportedError"

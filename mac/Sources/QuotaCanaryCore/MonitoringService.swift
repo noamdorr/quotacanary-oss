@@ -118,7 +118,8 @@ public final class MonitoringService {
     _ = try resolveName(rawName, provider: provider) // refuse a taken name before any read
 
     let (result, record) = await readRecorded(provider: provider, key: key)
-    let balances = try result.get()
+    let reply = try result.get()
+    let balances = try reply.validatedBalances(for: provider)
     let name = try resolveName(rawName, provider: provider) // again: the list may have changed
     let id = makeID()
     var fresh = Connection(
@@ -170,7 +171,7 @@ public final class MonitoringService {
     let startedAt = now()
     let generation = readGeneration(for: id)
     let read = await readRecorded(provider: current.provider, key: key)
-    let balances = try finishRead(read, for: id, generation: generation)
+    let reply = try finishRead(read, for: id, generation: generation)
     try Task.checkCancellation()
     // Re-look-up after the await: settings may have been saved meanwhile.
     guard let index = connections.firstIndex(where: { $0.id == id }) else {
@@ -180,7 +181,18 @@ public final class MonitoringService {
       return connections[index] // a newer reading already landed; never overwrite it
     }
     var updated = connections
-    updated[index].lastReading = Reading(balances: balances, checkedAt: startedAt)
+    let previous = updated[index]
+    try updated[index].applyReading(reply, at: startedAt)
+    // Clear the local outage in the same write as the recovered reading.
+    updated[index].monitoring.localIncident = nil
+    if !previous.hasSharedHunterCredits, updated[index].hasSharedHunterCredits,
+       !updated[index].pendingWarningReviews.contains("credits"),
+       let current = updated[index].poolRows.first.flatMap({ AlertSeverity(status: $0.status) }) {
+      // A notification already delivered for either estimate still counts
+      // for this incident. A subsequent escalation must remain eligible.
+      let delivered = previous.poolRows.filter(\.alerts).map { previous.alertMark(for: $0.key.creditType) }.max() ?? .none
+      if delivered > .none { updated[index].alertMarks["credits"] = min(current, delivered) }
+    }
     updated[index].dropEndedMutes(now: now())
     do {
       try store.save(updated)
@@ -204,6 +216,7 @@ public final class MonitoringService {
         throw MonitorError.notConnected
       }
       updated[index].poolSettings[key.creditType] = settings
+      updated[index].pendingWarningReviews.removeAll { $0 == key.creditType }
     }
     do {
       try store.save(updated)
@@ -221,9 +234,27 @@ public final class MonitoringService {
     guard let index = connections.firstIndex(where: { $0.id == id }) else {
       throw MonitorError.notConnected
     }
-    guard !creditTypes.isEmpty else { return connections[index] }
+    // A checklist open during a plan change still holds request IDs.
+    guard !creditTypes.isEmpty, !connections[index].hasSharedHunterCredits else { return connections[index] }
     var updated = connections
-    updated[index].watchedCreditTypes = WatchedBalances.normalized(creditTypes, for: updated[index])
+    let watched = WatchedBalances.normalized(creditTypes, for: updated[index])
+    if watched == nil, var reading = updated[index].lastReading {
+      // "Watch all" removes the explicit IDs. Preserve a selected project
+      // already lost by an older app even if there was no sample to retain.
+      let gaps = updated[index].missingSelections
+      if !gaps.isEmpty {
+        guard reading.balances.count + (reading.missing?.count ?? 0) + gaps.count <= Reading.maximumBalances else {
+          throw MonitorError.provider(updated[index].provider, .missingField("balances"))
+        }
+        reading.unmeasured = gaps
+        updated[index].lastReading = reading
+      }
+    }
+    updated[index].watchedCreditTypes = watched
+    if updated[index].monitoring.lastCheckMissedBalance && !updated[index].hasMissingBalances {
+      updated[index].monitoring = MonitoringState()
+      updated[index].monitoring.localIncident = connections[index].monitoring.localIncident
+    }
     guard updated != connections else { return connections[index] }
     do {
       try store.save(updated)
@@ -274,11 +305,19 @@ public final class MonitoringService {
 
     let generation = readGeneration(for: id)
     let read = await readRecorded(provider: current.provider, key: key)
-    let balances = try finishRead(read, for: id, generation: generation)
+    let reply = try finishRead(read, for: id, generation: generation)
+    _ = try reply.validatedBalances(for: current.provider)
     // Removed while the new key was being checked: write nothing, so a
     // removed connection cannot come back through its Keychain item.
     guard let index = connections.firstIndex(where: { $0.id == id }) else {
       throw MonitorError.notConnected
+    }
+    // A different account must not silently replace a watched project or
+    // restart the same failure incident. Check before writing the key.
+    var candidate = connections[index]
+    try candidate.applyReading(reply, at: now())
+    guard !candidate.hasMissingBalances else {
+      throw MonitorError.provider(candidate.provider, .missingWatchedBalance)
     }
     let ref = connections[index].credentialRef
     let previous = try? credentials.read(ref: ref)
@@ -289,7 +328,7 @@ public final class MonitoringService {
       throw MonitorError.credentialWriteFailed
     }
     var updated = connections
-    updated[index].lastReading = Reading(balances: balances, checkedAt: now())
+    updated[index] = candidate
     updated[index].dropEndedMutes(now: now())
     // A working new key ends any failure incident and re-arms its alerts.
     updated[index].monitoring = MonitoringState()
@@ -402,6 +441,17 @@ public final class MonitoringService {
 
   // MARK: Monitoring health (QUO-133)
 
+  /// Disk failure is itself a reason to warn. Keep just the incident in
+  /// memory if it cannot be saved. Never publish an unsaved reading.
+  func updateLocalIncident(id: String, _ incident: LocalCheckIncident) {
+    guard let index = connections.firstIndex(where: { $0.id == id }),
+          connections[index].monitoring.localIncident != incident else { return }
+    var updated = connections
+    updated[index].monitoring.localIncident = incident
+    try? store.save(updated)
+    connections = updated
+  }
+
   /// Saves one connection's failure count and alert flags. A connection
   /// removed meanwhile is skipped. On a failed save nothing changes.
   public func updateMonitoring(id: String, _ state: MonitoringState) throws {
@@ -424,11 +474,11 @@ public final class MonitoringService {
     return generation
   }
 
-  private typealias RecordedRead = (Result<[PoolBalance], Error>, CheckRecord?)
+  private typealias RecordedRead = (Result<ProviderReply, Error>, CheckRecord?)
 
   /// A check that read fine drops its body; a failed one keeps the
   /// redacted slice the local inspector shows. Diagnostics omit it.
-  private func finishRead(_ read: RecordedRead, for id: String, generation: ReadGeneration) throws -> [PoolBalance] {
+  private func finishRead(_ read: RecordedRead, for id: String, generation: ReadGeneration) throws -> ProviderReply {
     guard readGenerations[id] === generation else { throw generation.removalError }
     let (result, record) = read
     if let record { lastChecks[id] = (try? result.get()) == nil ? record : record.withoutBody }
@@ -444,16 +494,16 @@ public final class MonitoringService {
     }
   }
 
-  private func read(provider: ProviderID, key: String, transport: ProviderTransport) async throws -> [PoolBalance] {
+  private func read(provider: ProviderID, key: String, transport: ProviderTransport) async throws -> ProviderReply {
     do {
       // A provider this build does not know (state file from a newer
       // release) has no definition to read with; nothing is sent.
       guard let definition = ProviderRegistry.current.definition(provider) else {
         throw ProviderReadError.missingField("catalog")
       }
-      let balances = try await definition.read(key, transport)
-      guard balances.count <= Reading.maximumBalances else { throw ProviderReadError.missingField("balances") }
-      return balances
+      let reply = try await definition.readReply(key, transport)
+      guard reply.balances.count <= Reading.maximumBalances else { throw ProviderReadError.missingField("balances") }
+      return reply
     } catch let error as ProviderReadError {
       throw MonitorError.provider(provider, error)
     }

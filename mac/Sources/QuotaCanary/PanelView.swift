@@ -46,6 +46,11 @@ struct BirdLabel: View {
 enum MenuBarPanel {
   private(set) static weak var window: NSWindow?
 
+  static var isPresented: Bool {
+    guard let window, window.isVisible else { return false }
+    return Entrance.placed(window.frame, on: NSScreen.screens.map(\.frame))
+  }
+
   /// orderOut, not close: SwiftUI owns this window, and closing a window
   /// someone else retains can over-release it.
   static func dismiss() {
@@ -175,16 +180,17 @@ struct PanelView: View {
       .padding(.horizontal, 8).padding(.vertical, 6)
       if !panel.attention.isEmpty {
         section(Copy.attentionSection, count: fit.attention.scroll == nil ? nil : panel.attention.count)
-        list(fit.attention) { rows(panel.attention, topUp: true, failing: shown.failingIDs) }
+        list(fit.attention) { rows(panel.attention, topUp: true, shown: shown) }
       }
       if panel.quietCount > 0 {
         if !panel.attention.isEmpty { Divider().padding(.horizontal, 8) }
         section(panel.quietHeading, count: fit.quiet.scroll == nil ? nil : panel.quiet.count)
-        list(fit.quiet) { rows(panel.quiet, topUp: false) }
+        list(fit.quiet) { rows(panel.quiet, topUp: false, shown: shown) }
       }
       if let notice = model.loadNotice { ErrorLine(message: notice).padding(.horizontal, 8) }
-      AlertProblemLine(model: model, alerts: model.alerts, notifications: model.notifications)
-      FirstRunPrompts(model: model, notifications: model.notifications, login: model.startAtLogin, updater: model.updater)
+      if model.addingOn == nil {
+        MonitoringSetup(model: model).padding(.horizontal, 8)
+      }
       UpdateReadyLine(updater: model.updater, model: model)
       Divider().padding(.horizontal, 8)
       menuAction(Copy.addConnectionMenu) { model.beginAdding(on: .panel) }.disabled(model.isBusy)
@@ -214,11 +220,10 @@ struct PanelView: View {
     } else { rows() }
   }
 
-  /// `failing`: connections whose balance lines are old, under their failure line (QUO-449).
-  private func rows(_ lines: [BalancesAsShown.PanelLine], topUp: Bool, failing: Set<String> = []) -> some View {
+  private func rows(_ lines: [BalancesAsShown.PanelLine], topUp: Bool, shown: BalancesAsShown) -> some View {
     VStack(spacing: 0) {
       ForEach(lines) { item in
-        line(item, topUp: topUp, failing: failing)
+        line(item, topUp: topUp, shown: shown)
           .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
             if abs((rowHeights[item.id] ?? 0) - height) > 0.5 { rowHeights[item.id] = height }
           }
@@ -228,20 +233,27 @@ struct PanelView: View {
 
   /// `topUp` adds the visible "Top up" button (Needs attention rows only).
   @ViewBuilder
-  private func line(_ line: BalancesAsShown.PanelLine, topUp: Bool, failing: Set<String>) -> some View {
+  private func line(_ line: BalancesAsShown.PanelLine, topUp: Bool, shown: BalancesAsShown) -> some View {
     switch line {
     case let .localFailure(failure): failureRow(failure)
     case let .local(connection, row, extra):
-      // Under a failing connection's line, its number is from the last good check (QUO-449).
-      balanceRow(connection, row: row, extra: extra, topUp: topUp, old: failing.contains(connection.id))
+      let health = shown.health(of: connection, row: row)
+      balanceRow(connection, row: row, extra: extra, topUp: topUp && row.warns, health: health)
     }
   }
 
   private func balanceRow(
-    _ connection: Connection, row: PoolRow, extra: Int, topUp: Bool, old: Bool
+    _ connection: Connection, row: PoolRow, extra: Int, topUp: Bool, health: MonitoringHealth
   ) -> some View {
     HStack(spacing: 4) {
-      balanceRowButton(connection, row: row, extra: extra, old: old)
+      if health.isTrusted {
+        balanceRowButton(connection, row: row, extra: extra)
+      } else {
+        TimelineView(.periodic(from: .now, by: 30)) { context in
+          let cue = health.cue { ConnectedView.relative($0, now: referenceDate ?? context.date) }
+          balanceRowButton(connection, row: row, extra: extra, cue: cue)
+        }
+      }
       if topUp {
         TopUpButton(url: connection.provider.topupURL).buttonStyle(.bordered).controlSize(.small)
         MuteMenuButton(model: model, row: row).buttonStyle(.bordered).controlSize(.small)
@@ -253,13 +265,16 @@ struct PanelView: View {
     }
   }
 
-  private func balanceRowButton(_ connection: Connection, row: PoolRow, extra: Int, old: Bool) -> some View {
+  private func balanceRowButton(_ connection: Connection, row: PoolRow, extra: Int, cue: String? = nil) -> some View {
     // Sorts the pool's history: once per row, shared with its label.
-    let eta = model.eta(for: row)
+    let eta = cue == nil ? model.eta(for: row) : nil
+    let review = row.needsWarningReview
+    let note = review ? Copy.hunterReview : (row.backFromMute ? Copy.backFromMute : nil)
+    let summary = [connection.name, cue, PoolRowView.summary(row, eta: eta)].compactMap { $0 }.joined(separator: ", ")
     return Button { StackWindow.show(model: model, selecting: row.key) } label: {
       AdaptiveRowLine(
         name: connection.name, detail: row.pool.label,
-        nameNote: old ? Copy.oldBalanceNote : (row.backFromMute ? Copy.backFromMute : nil)
+        nameNote: cue != nil ? Copy.oldBalanceNote : note
       ) {
         StatusCue(row: row)
         ProviderLogo(provider: connection.provider)
@@ -276,10 +291,11 @@ struct PanelView: View {
       .opacity(row.muted ? MutedCue.dimming : 1)
     }
     .buttonStyle(QuietMenuStyle())
-    .help(connection.name + ", " + PoolRowView.summary(row, eta: eta))
+    .help(summary)
     .accessibilityElement(children: .ignore)
-    .accessibilityLabel(connection.name + ", " + PoolRowView.summary(row, eta: eta)
-      + (extra > 0 ? ", " + Copy.additionalBalances(extra) : "") + (old ? ", " + Copy.oldBalanceNote : ""))
+    .accessibilityLabel(summary
+      + (review ? ", " + Copy.hunterReview : "")
+      + (extra > 0 ? ", " + Copy.additionalBalances(extra) : ""))
   }
 
   private func failureRow(_ failure: BalancesAsShown.LocalFailure) -> some View {
@@ -292,7 +308,7 @@ struct PanelView: View {
           Image(systemName: "clock.badge.exclamationmark").frame(width: 14)
           ProviderLogo(provider: connection.provider)
         } trailing: { _ in
-          Text(connection.lastReading.map { Copy.lastGoodShort(ConnectedView.relative($0.checkedAt, now: referenceDate ?? context.date)) } ?? Copy.noGoodCheckYet)
+          Text(connection.lastGoodCheck.map { Copy.lastGoodShort(ConnectedView.relative($0, now: referenceDate ?? context.date)) } ?? Copy.noGoodCheckYet)
             .font(.caption).foregroundStyle(.secondary).fixedSize()
         }
       }
@@ -331,9 +347,6 @@ struct PanelView: View {
 
       AlertProblemLine(model: model, alerts: model.alerts, notifications: model.notifications)
       if model.hasAnyConnection { PanelActions(model: model) }
-      FirstRunPrompts(
-        model: model, notifications: model.notifications, login: model.startAtLogin, updater: model.updater
-      )
       UpdateReadyLine(updater: model.updater, model: model)
       if model.showsConnectForm { ConnectStep(model: model) }
 
@@ -439,6 +452,10 @@ struct ConnectForm: View {
         onSubmit: submit
       )
       .disabled(model.isBusy || !model.keyEntryOpen)
+    }
+    if provider == .hunter {
+      Text(Copy.hunterAllowanceNote)
+        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
     if let requirement = Copy.keyRequirement(provider.rawValue) {
       Text(requirement)
@@ -700,7 +717,7 @@ struct HealthLine: View {
   }
 
   static func text(connection: Connection, health: ConnectionHealth?, now: Date) -> String {
-    let lastRead = connection.lastReading?.checkedAt
+    let lastRead = connection.lastGoodCheck
     func ago(_ date: Date) -> String { ConnectedView.relative(date, now: now) }
     switch health {
     case .checking:
@@ -711,7 +728,7 @@ struct HealthLine: View {
       return (lastSuccess ?? lastRead).map { Copy.lastGoodCheck(ago($0)) } ?? Copy.noGoodCheckYet
     case let .ok(lastSuccess):
       return Copy.checked(ago(lastSuccess))
-    case nil where connection.monitoring.consecutiveFailures > 0:
+    case nil where connection.monitoring.consecutiveFailures > 0 || connection.monitoring.hasLocalFailure || connection.hasMissingBalances:
       // Relaunched mid-incident: the saved reading is the last good one, not a fresh check.
       return lastRead.map { Copy.lastGoodCheck(ago($0)) } ?? Copy.noGoodCheckYet
     case nil:
@@ -747,10 +764,6 @@ struct LoginPromptRow: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 6) {
       Text(Copy.startAtLoginPromptTitle).font(.subheadline.weight(.semibold))
-      Text(Copy.startAtLoginPromptBody)
-        .font(.caption)
-        .foregroundStyle(.secondary)
-        .fixedSize(horizontal: false, vertical: true)
       HStack {
         Button(Copy.startAtLoginEnable) { login.answerPrompt(enable: true) }
         Button(Copy.startAtLoginNotNow) { login.answerPrompt(enable: false) }
@@ -778,20 +791,41 @@ extension BirdLabel {
   }
 }
 
-/// One first-run question at a time: alerts, then start at login, then updates.
-struct FirstRunPrompts: View {
-  var model: AppModel
-  var notifications: NotificationSettings
-  var login: StartAtLogin
-  var updater: Updater
+/// The same system-wide status and opt-ins follow the last setup step
+/// on both surfaces. A checked warning box only opts in that balance.
+struct MonitoringSetup: View {
+  let model: AppModel
+
+  private var loginStatus: String {
+    let login = model.startAtLogin
+    if login.needsApproval { return Copy.loginPending }
+    return login.isOn ? Copy.loginOn : Copy.loginOff
+  }
 
   var body: some View {
-    if notifications.showsPrompt(hasConnections: model.hasAnyConnection) {
-      AlertsPromptRow(model: model, notifications: notifications)
-    } else if login.showsPrompt(hasConnections: model.hasAnyConnection) {
-      LoginPromptRow(login: login)
-    } else if updater.showsPrompt(hasConnections: model.hasAnyConnection) {
-      UpdatePromptRow(updater: updater)
+    VStack(alignment: .leading, spacing: 6) {
+      // One question at a time. Each choice is independent.
+      if model.showsAlertsPrompt {
+        AlertsPromptRow(model: model, notifications: model.notifications)
+      } else if model.showsLoginPrompt {
+        LoginPromptRow(login: model.startAtLogin)
+      } else if model.showsUpdatePrompt {
+        UpdatePromptRow(updater: model.updater)
+      }
+      VStack(alignment: .leading, spacing: 3) {
+        Text(model.notifications.statusLine)
+        HStack(spacing: 10) {
+          Text(loginStatus)
+          Button(Copy.alertsManage) { SettingsWindow.show(model: model, pane: .general) }
+            .buttonStyle(.link)
+        }
+        Text(Copy.monitoringLimits).foregroundStyle(.secondary)
+        if model.alerts.problem == .failed {
+          Label(Copy.undeliveredFailed, systemImage: "bell.slash").foregroundStyle(.red)
+        }
+      }
+      .font(.caption)
+      .fixedSize(horizontal: false, vertical: true)
     }
   }
 }
@@ -872,6 +906,7 @@ struct AlertProblemLine: View {
 
   var body: some View {
     if let problem = alerts.problem,
+       problem == .failed || problem == .notSubmitted(notifications.permission),
        !notifications.showsPrompt(hasConnections: model.hasAnyConnection)
     {
       Label(problem.message, systemImage: "bell.slash")
@@ -892,7 +927,7 @@ struct FailureStreakNote: View {
   var body: some View {
     let count = connection.monitoring.consecutiveFailures
     if count >= MonitoringDecider.failureThreshold {
-      Label(Copy.failuresInARow(count), systemImage: "exclamationmark.arrow.triangle.2.circlepath")
+      Label(connection.monitoring.lastCheckMissedBalance ? Copy.compactMissingBalance : Copy.failuresInARow(count), systemImage: "exclamationmark.arrow.triangle.2.circlepath")
         .font(.caption)
         .foregroundStyle(StatusIndicator.checkFailedTextColor)
         .fixedSize(horizontal: false, vertical: true)

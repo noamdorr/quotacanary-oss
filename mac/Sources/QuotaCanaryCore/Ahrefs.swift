@@ -28,11 +28,18 @@ public enum Ahrefs: HandWrittenProvider {
     return try parse(response)
   }
 
-  /// A limit and what is left of it, or nil when the limit is not a number.
-  private static func remaining(limit: Any?, usage: Any?) -> (balance: Double, limit: Double)? {
-    guard let limit = ProviderJSON.finiteOrNil(limit) else { return nil }
-    let used = ProviderJSON.finiteOrNil(usage) ?? 0
-    return (max(limit - used, 0), limit)
+  // Both limits constrain the same pool. Ignoring a broken counter on the
+  // tighter one would silently report the other one's larger balance.
+  private static func remaining(_ limits: [String: Any], _ scope: String) throws -> (balance: Double, limit: Double)? {
+    let field = "units_limit_\(scope)"
+    guard let value = limits[field], !(value is NSNull) else { return nil }
+    guard let limit = ProviderJSON.finiteOrNil(value) else { throw ProviderReadError.missingField(field) }
+    if limit == 0 { return (0, 0) }
+    let usage = "units_usage_\(scope)"
+    guard let left = ProviderJSON.remaining(limit: limit, usage: limits[usage]) else {
+      throw ProviderReadError.missingField(usage)
+    }
+    return (max(left, 0), limit)
   }
 
   public static func parse(_ response: HTTPResponse) throws -> [PoolBalance] {
@@ -51,8 +58,8 @@ public enum Ahrefs: HandWrittenProvider {
     guard let limits = object?["limits_and_usage"] as? [String: Any] else {
       throw ProviderReadError.missingField("limits_and_usage")
     }
-    let workspace = remaining(limit: limits["units_limit_workspace"], usage: limits["units_usage_workspace"])
-    let apiKey = remaining(limit: limits["units_limit_api_key"], usage: limits["units_usage_api_key"])
+    let workspace = try remaining(limits, "workspace")
+    let apiKey = try remaining(limits, "api_key")
     let tighter: (balance: Double, limit: Double)?
     if let workspace, let apiKey {
       tighter = apiKey.balance < workspace.balance ? apiKey : workspace

@@ -1,19 +1,18 @@
 import Foundation
 
-/// Reads a balance for any catalog entry. Port of src/lib/adapters/catalog.ts:
-/// the same request building, status mapping, body checks and pool rules, so
-/// the catalog proves itself here the way it does on the web.
-///
-/// Mac-only differences, both deliberate: HTTP 429 is `rateLimited` unless
-/// the entry overrides it (every Mac adapter does this, QUO-133), and a
-/// vendor-reported error is `reportedError` carrying the vendor's string for
-/// the row, as the web shows it; diagnostics export only the case name.
+/// Reads the shared catalog using Mac error mapping and strict usage checks.
+/// HTTP 429 is rateLimited unless overridden. Vendor errors can appear on
+/// the row, but diagnostics export only the case name.
 public enum CatalogProvider {
   /// Rejected keys and throttling unless the entry says otherwise; every
   /// other failing status renders as "<name> returned <status>."
   static let defaultErrors: [String: CatalogEntry.ErrorKind] = ["401": .invalidKey]
 
   public static func read(_ entry: CatalogEntry, key: String, transport: ProviderTransport) async throws -> [PoolBalance] {
+    try await readReply(entry, key: key, transport: transport).balances
+  }
+
+  static func readReply(_ entry: CatalogEntry, key: String, transport: ProviderTransport) async throws -> ProviderReply {
     let request = try request(entry, key: key)
     let response: HTTPResponse
     do {
@@ -21,7 +20,7 @@ public enum CatalogProvider {
     } catch {
       throw ProviderReadError.unreachable
     }
-    return try parse(entry, response)
+    return try parseReply(entry, response)
   }
 
   /// The key never lands anywhere the entry did not ask for: one header, one
@@ -45,6 +44,10 @@ public enum CatalogProvider {
   }
 
   public static func parse(_ entry: CatalogEntry, _ response: HTTPResponse) throws -> [PoolBalance] {
+    try parseReply(entry, response).balances
+  }
+
+  static func parseReply(_ entry: CatalogEntry, _ response: HTTPResponse) throws -> ProviderReply {
     let status = String(response.status)
     let kind = entry.errors?[status] ?? defaultErrors[status]
     switch kind {
@@ -67,12 +70,33 @@ public enum CatalogProvider {
        CFGetTypeID(flag) == CFBooleanGetTypeID(), flag.boolValue == reject.equals {
       throw ProviderReadError.keyRejected
     }
-    let balances = entry.pools.compactMap { balance(of: $0, in: json) }
+    // Hunter's two request counts are rounded estimates of one budget when
+    // credits is present. Even a malformed credits object rules out using them.
+    if entry.id == "hunter", let credits = value(at: "data.requests.credits", in: json) {
+      guard let remaining = ProviderJSON.finiteOrNil(value(at: "remaining", in: credits)) else {
+        throw ProviderReadError.missingField("data.requests.credits.remaining")
+      }
+      let cap = ProviderJSON.finiteOrNil(value(at: "available", in: credits))
+        .flatMap { $0 > 0 && $0 >= remaining ? $0 : nil }
+      let pool = Pool(creditType: "credits", label: Copy.hunterSharedCredits, unit: .credits, cap: cap)
+      return ProviderReply(balances: [PoolBalance(pool: pool, balance: remaining)])
+    }
+    let balances = entry.pools.compactMap { balance(of: $0, provider: entry.id, in: json) }
     guard !balances.isEmpty else {
       // Named after the first pool's primary path, like the hand-written ports.
       throw ProviderReadError.missingField(entry.pools.first.flatMap { $0.balance ?? $0.limit } ?? "pools")
     }
-    return balances
+    var reply = ProviderReply(balances: balances)
+    for spec in entry.pools where spec.balance == nil && !balances.contains(where: { $0.pool.creditType == spec.creditType }) {
+      let remaining = "data.requests.\(spec.creditType).remaining"
+      if entry.id == "hunter", value(at: remaining, in: json) != nil {
+        reply.unreadable[spec.creditType] = remaining
+      } else if let limit = spec.limit, let used = spec.used,
+         let cap = ProviderJSON.finiteOrNil(value(at: limit, in: json)), cap > 0 {
+        reply.unreadable[spec.creditType] = used
+      }
+    }
+    return reply
   }
 
   /// A failing status reads its body only for a bodyError rule that asks to;
@@ -121,24 +145,32 @@ public enum CatalogProvider {
     }
   }
 
-  /// The pool rules shared with the web. `Pool.cap` is the web's balanceLimit.
-  static func balance(of spec: CatalogEntry.PoolSpec, in json: Any) -> PoolBalance? {
+  static func balance(of spec: CatalogEntry.PoolSpec, provider: String, in json: Any) -> PoolBalance? {
     func number(_ path: String?) -> Double? {
       path.flatMap { ProviderJSON.finiteOrNil(value(at: $0, in: json)) }
     }
     let used = number(spec.used)
     var pool = Pool(creditType: spec.creditType, label: spec.label, unit: spec.unit, cap: nil)
     guard let balancePath = spec.balance else {
-      // Limit given, balance absent: used defaults to 0, a limit of 0 is kept
-      // (a known allowance the plan lacks).
+      // Hunter reports the actual remaining request count on newer plans.
+      if provider == "hunter" {
+        pool.unit = .requests
+        if let raw = value(at: "data.requests.\(spec.creditType).remaining", in: json) {
+          guard let remaining = ProviderJSON.finiteOrNil(raw) else { return nil }
+          pool.cap = number(spec.limit).flatMap { $0 >= remaining && $0 >= 0 ? $0 : nil }
+          return PoolBalance(pool: pool, balance: remaining)
+        }
+      }
       guard let limit = number(spec.limit) else { return nil }
       pool.cap = limit
-      return PoolBalance(pool: pool, balance: limit - (used ?? 0))
+      if limit == 0 { return PoolBalance(pool: pool, balance: 0) }
+      guard let used, (limit - used).isFinite else { return nil }
+      return PoolBalance(pool: pool, balance: limit - used)
     }
     guard let balance = number(balancePath) else { return nil }
     if spec.limit != nil {
       if let limit = number(spec.limit), limit > 0 { pool.cap = limit }
-    } else if let used, balance + used > 0 {
+    } else if let used, (balance + used).isFinite, balance + used > 0 {
       // The web reports balance + used as-is. Here cap 0 means "not in plan"
       // (PoolStatus.unavailable), which an exhausted account is not, so a
       // derived total of 0 stays capless and reads as empty.

@@ -79,7 +79,19 @@ enum Snapshot {
     let hidden = hiding.connections.first?.id ?? ""
     _ = hiding.setWatched(id: hidden, creditTypes: ["verifications"])
 
+    let sharedReply = Scenarios.Step.respond(status: 200, body:
+      #"{"data":{"requests":{"credits":{"remaining":12.5,"available":1000},"searches":{"remaining":12},"verifications":{"remaining":25}}}}"#)
+    let shared = await model(ScriptedScenario(hunter: [sharedReply], connects: [.init(.hunter)]))
+    let review = await model(ScriptedScenario(hunter: [Scenarios.hunterOK, sharedReply], connects: [.init(.hunter)]))
+    if let id = review.connections.first?.id {
+      _ = review.setWatched(id: id, creditTypes: ["verifications"])
+      await review.refresh()
+    }
     let namedStates: [Scene] = [
+      ("hunter-shared", panel(shared)),
+      ("hunter-shared-window", window(shared, StackWindowState(selection: firstBalance(shared)))),
+      ("hunter-review", panel(review)),
+      ("hunter-review-window", window(review, StackWindowState(selection: firstBalance(review)))),
       ("watch-checklist-hunter", panel(choosing)),
       ("manage-hidden-balance", AnyView(ManageConnectionView(model: hiding, connectionID: hidden))),
       ("pools-two-hunter", panel(twoHunter)),
@@ -166,11 +178,14 @@ enum Snapshot {
     ))))
     // QUO-449: checks stopped (gold bird); a failing connection's red balance
     // under its line, marked old; muted balances counted in the At risk tab.
+    let missing = await SnapshotStacks.model(.missingBalance)
     let stopped = await SnapshotStacks.model(.checksStopped)
     let behind = await SnapshotStacks.model(.failingBehindLines)
     let behindAtRisk = StackWindowState()
     behindAtRisk.filter = .atRisk
     quietTruthStates += [
+      ("missing-balance", panel(missing, reference: reference)),
+      ("missing-balance-window", window(missing, StackWindowState(selection: firstBalance(missing)))),
       ("health-checks-stopped", panel(stopped, reference: reference)),
       ("failing-behind-lines", panel(behind, reference: reference)),
       ("failing-behind-lines-window-at-risk", window(behind, behindAtRisk)),
@@ -390,6 +405,13 @@ enum Snapshot {
     // Offline: the manual refresh is skipped, not counted as a failure.
     let offline = await model(.openRouter, system: .preview(online: false))
     await offline.refresh()
+    // A healthy cached balance beside a connection with a current reading.
+    var balances = Array(StackScenario.showcase.connections.prefix(2))
+    balances[0].lastReading?.checkedAt = reference.addingTimeInterval(-8 * 3600)
+    let mixed = AppModel(service: StackScenario(connections: balances, history: false).service(),
+                         system: .preview(online: false))
+    mixed.monitor.checkFinished(id: balances[1].id, health: .ok(lastSuccess: reference), error: nil)
+    let selected = StackWindowState(selection: balances[0].poolRows.first?.key)
     // macOS refuses: visible in the row and in Settings, app keeps working.
     let refused = await model(.openRouter, system: .preview(promptAnswered: false, loginRefuses: true))
     refused.startAtLogin.answerPrompt(enable: true)
@@ -397,6 +419,8 @@ enum Snapshot {
       ("health-checking", panel(checking)),
       ("refresh-checking", panel(refreshing)),
       ("health-offline", panel(offline)),
+      ("health-offline-mixed", panel(mixed, reference: reference)),
+      ("health-offline-mixed-window", window(mixed, selected)),
       // First-run question after the first successful connection.
       ("login-prompt", panel(await model(.openRouter, system: .preview(promptAnswered: false)))),
       ("login-prompt-refused", panel(refused)),
@@ -442,6 +466,12 @@ enum Snapshot {
       promptAnswered: false, alertsPromptAnswered: false, notifier: FakeNotificationCenter()
     ))
     await prompt.alerts.settle()
+    await prompt.notifications.reload()
+    let skipped = await model(.hunter, system: .preview(
+      promptAnswered: false, alertsPromptAnswered: false, notifier: FakeNotificationCenter()
+    ))
+    await skipped.answerAlertsPrompt(enable: false)
+    await skipped.alerts.settle()
     // Hunter verifications at 60 of 1,000 (critical at 66): the bird's
     // critical shape, one notification handed to the fake center.
     let critical = await model(.hunter)
@@ -458,7 +488,11 @@ enum Snapshot {
     await testFailed.sendTestNotification()
     return [
       ("alerts-prompt", panel(prompt)),
+      ("alerts-prompt-window", window(prompt, StackWindowState(selection: firstBalance(prompt)), width: 760, height: 480)),
+      ("alerts-skipped", panel(skipped)),
+      ("alerts-skipped-window", window(skipped, StackWindowState(selection: firstBalance(skipped)))),
       ("pools-critical", panel(critical)),
+      ("alerts-allowed-window", window(critical, StackWindowState(selection: firstBalance(critical)))),
       ("pools-critical-denied", panel(denied)),
       // QUO-437: the inspector's notifications-off note under its warnings.
       ("pools-critical-denied-window", window(denied, StackWindowState(
@@ -471,6 +505,49 @@ enum Snapshot {
 
   // MARK: Monitoring health (QUO-133)
 
+  /// Drive the actual scheduler and stores so these scenes include the
+  /// accepted notification, the stale amount and the stopped-checks mark.
+  private static func localOutageScenes() async -> [Scene]? {
+    var scenes: [Scene] = []
+    for cause in ["keychain", "missing-key", "storage"] {
+      let keys = InMemoryCredentialStore()
+      let store = InMemoryConnectionStore()
+      let center = FakeNotificationCenter(permission: .allowed)
+      let interval = PollScheduler.nominalInterval
+      let clock = ManualClock(now: reference.addingTimeInterval(-3 * interval))
+      var hooks = SystemHooks.preview(notifier: center)
+      hooks.clock = clock
+      let service = MonitoringService(
+        credentials: keys, store: store, transport: ScriptedTransport([
+          .respond(status: 200, body: #"{"data":{"total_credits":100,"total_usage":50}}"#),
+          .respond(status: 200, body: #"{"data":{"total_credits":100,"total_usage":98}}"#),
+        ]), now: { clock.now }
+      )
+      let app = AppModel(service: service, system: hooks)
+      await SnapshotStacks.connect(app, .openrouter)
+      guard let connection = app.connections.first else { return nil }
+      keys.failing = cause == "keychain"
+      store.failSaves = cause == "storage"
+      if cause == "missing-key" { try? keys.delete(ref: connection.credentialRef) }
+      for _ in 1...3 {
+        clock.advance(by: interval)
+        await app.scheduler.settle()
+        await app.alerts.settle()
+      }
+      guard app.shown.birdSeverity == .low, center.delivered.count == 1,
+            let alert = center.delivered.first, alert.body == app.monitor.messages[connection.id] else {
+        FileHandle.standardError.write(Data("snapshot: local monitoring failed for \(cause)\n".utf8))
+        return nil
+      }
+      scenes += [
+        ("health-\(cause)", panel(app, reference: reference)),
+        ("health-\(cause)-window", window(app, StackWindowState(selection: firstBalance(app)))),
+        ("notification-\(cause)", AnyView(NotificationBanner(notification: alert))),
+      ]
+    }
+    return scenes
+  }
+
   /// Three failed checks in a row, a rejected key, a rate limit, and three
   /// failures with notifications off. Returns nil (failing the run) if the
   /// failure notification does not reach the notification center, so the
@@ -482,6 +559,7 @@ enum Snapshot {
       await failing.alerts.settle()
       return failing
     }
+    guard let local = await localOutageScenes() else { return nil }
     let centers = (0..<3).map { _ in FakeNotificationCenter(permission: .allowed) }
     let threeFailed = await failing(.fail, checks: 3, center: centers[0])
     let rejected = await failing(.respond(status: 401, body: "{}"), checks: 2, center: centers[1])
@@ -503,7 +581,7 @@ enum Snapshot {
     blip.scheduler.handle(.reachabilityChanged(online: false))
     blip.scheduler.handle(.reachabilityChanged(online: true))
     await blip.scheduler.settle()
-    return [
+    return local + [
       // QUO-446: every connection failing, so the header names the last good check.
       ("health-three-failures", panel(threeFailed)),
       ("health-key-rejected-after-blip", panel(blip)),

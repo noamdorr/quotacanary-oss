@@ -13,7 +13,8 @@ enum SettingsWindow {
   /// Found by this, not by title: the title follows the pane.
   static let identifier = NSUserInterfaceItemIdentifier("QuotaCanarySettings")
 
-  static func show(model: AppModel) {
+  static func show(model: AppModel, pane: SettingsPane? = nil) {
+    if let pane { navigation.pane = pane }
     MenuBarPanel.dismiss()
     if let window, window.isVisible {
       NSApp.activate()
@@ -243,6 +244,14 @@ struct PoolThresholdSettings: View {
       VStack(alignment: .leading, spacing: 8) {
         if connectionID == nil { ConnectionTitle(connection: connection, font: .headline) }
         ForEach(ConnectionPresentation.rankedPools(connection.poolRows).filter { selectedBalance == nil || $0.key == selectedBalance }) { row in
+          if row.needsWarningReview {
+            Text(connection.hasSharedHunterCredits ? Copy.hunterReviewNote : Copy.warningsOff)
+              .font(.callout).fixedSize(horizontal: false, vertical: true)
+            Button(Copy.hunterKeepOff) {
+              saveError = model.stopMonitoring(row)
+            }
+            .disabled(store.drafts.isDirty(row.key, saved: row.settings))
+          }
           PoolSettingsEditor(
             row: row, draft: binding(for: row), compact: selectedBalance != nil,
             focusToken: revealed == row.key ? revealToken : nil
@@ -504,7 +513,7 @@ struct AlertsSettingsSection: View {
       }
       Hint(text: Copy.alertsPanelNote)
     }
-    .task { await notifications.reload() }
+    .task { await model.reloadNotificationPermission() }
   }
 
   private func act(_ work: @escaping @MainActor () async -> Void) {

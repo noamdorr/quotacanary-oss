@@ -76,6 +76,17 @@ enum InteractionSmoke {
     let all = balances(model, .all)
     if all.isEmpty {
       check(inspectorName(stack, model) == nil, "an empty stack has nothing selected")
+      await expect("the empty stack has a visible, enabled Add connection button") {
+        emptyStackButton(stack) != nil
+      }
+      emptyStackButton(stack)?.performClick(nil)
+      await expect("the empty stack opens setup directly") {
+        model.isAddingInWindow && stack.attachedSheet.map { !textFields($0).isEmpty } == true
+      }
+      if let sheet = stack.attachedSheet { key(sheet, "\u{1b}", code: 53) }
+      await expect("the empty stack restores its action after cancel") {
+        !model.isAddingInWindow && stack.attachedSheet == nil && emptyStackButton(stack) != nil
+      }
     } else {
       await selection(stack, model, all)
       await filtersAndSearch(stack, model, search)
@@ -367,6 +378,15 @@ enum InteractionSmoke {
     }
   }
 
+  private static func emptyStackButton(_ stack: NSWindow) -> NSButton? {
+    guard let root = stack.contentView else { return nil }
+    return views(root).compactMap { $0 as? NSButton }.first { button in
+      let frame = button.convert(button.bounds, to: nil)
+      return button.title == Copy.addConnectionButton && button.isEnabled && !button.isHiddenOrHasHiddenAncestor
+        && !frame.isEmpty && stack.contentLayoutRect.contains(frame)
+    }
+  }
+
   private static func addConnection(_ stack: NSWindow, _ model: AppModel, _ search: NSTextField, size: NSSize) async {
     let buttons = toolbarButtons(stack, after: search)
     check(buttons.count >= 3, "toolbar shows refresh, add and settings buttons (\(buttons.count) found)")
@@ -499,6 +519,19 @@ enum InteractionSmoke {
     }
     key(settings, "w", code: 13, flags: .command)
     await expect("closing Settings again") { !settings.isVisible }
+    if model.hasAnyConnection {
+      SettingsWindow.show(model: model, pane: .balanceWarnings)
+      await expect("Balance warnings is open before the setup shortcut") {
+        settings.isVisible && segment(settings, Copy.settingsBalances)?.isSelected == true
+      }
+      SettingsWindow.show(model: model, pane: .general)
+      await expect("the setup shortcut leads to General even with Settings open") {
+        settings.isVisible && segment(settings, Copy.settingsGeneral)?.isSelected == true
+          && settings.title == Copy.settingsGeneral
+      }
+      key(settings, "w", code: 13, flags: .command)
+      await expect("closing the setup shortcut leaves the stack open") { !settings.isVisible && stack.isVisible }
+    }
   }
 
   private static func reopen(_ stack: NSWindow, _ model: AppModel) async {
@@ -728,20 +761,28 @@ extension InteractionSmoke {
     let started = ProcessInfo.processInfo.systemUptime
     NSApplication.shared.setActivationPolicy(.accessory) // as the bundle's LSUIElement
     Task { @MainActor in
-      let popoverOpen = { MenuBarPanel.window?.isVisible == true }
+      let popoverOpen = { MenuBarPanel.isPresented }
       let stackOpen = { visible(Copy.appName) > 0 }
       if model.hasAnyConnection {
         try? await Task.sleep(for: .seconds(3))
         check(!popoverOpen() && !stackOpen(), "with a connection, launch opens nothing")
       } else {
-        _ = await until { popoverOpen() || stackOpen() }
+        let formVisible = {
+          popoverOpen() && model.showsConnectForm && MenuBarPanel.window.map { !textFields($0).isEmpty } == true
+        }
+        let windowReady = { stackOpen() && !model.isBusy && window(Copy.appName).flatMap(emptyStackButton) != nil }
+        _ = await until { formVisible() || windowReady() }
         let seconds = ProcessInfo.processInfo.systemUptime - started
         if popoverOpen() {
-          check(seconds < 2.5 && model.showsConnectForm, String(format: "first launch: popover with the connect form after %.1fs", seconds))
+          check(seconds < 2.5 && formVisible() && !stackOpen(), String(format: "first launch: visible popover form after %.1fs", seconds))
         } else {
-          check(stackOpen(), "first launch: no menu bar bird found, the stack window opened instead")
+          check(windowReady(), String(format: "first launch: actionable stack visible=%@ after %.1fs", String(windowReady()), seconds))
         }
       }
+      let surfaces = NSApp.windows.map { window in
+        "\(Swift.type(of: window)) visible=\(window.isVisible) frame=\(window.frame) fields=\(textFields(window).count)"
+      }
+      print("launch: before reopen, popover=\(popoverOpen()), stack=\(stackOpen()), windows=\(surfaces)")
       // Twice, as from Finder: the window comes forward once, never doubled.
       for _ in 0..<2 { sendReopen() }
       await expect("reopen brings the stack window forward") { stackOpen() }

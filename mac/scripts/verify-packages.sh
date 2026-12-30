@@ -39,7 +39,10 @@ for APP in "$TMP/zip/QuotaCanary.app" "$MOUNT/QuotaCanary.app"; do
   [ "$(read_plist CFBundleIdentifier)" = com.quotacanary.mac ] || fail 'wrong bundle identifier'
   [ "$(read_plist QuotaCanarySourceTree)" = "$TREE" ] || fail 'wrong signed source tree'
   [ "$(read_plist LSMinimumSystemVersion)" = 26.0 ] || fail 'wrong minimum OS'
-  lipo "$APP/Contents/MacOS/QuotaCanary" -verify_arch arm64 x86_64 || fail 'missing architecture'
+  # One call per slice: lipo in Command Line Tools 27.2 rejects two architectures at once.
+  for ARCH in arm64 x86_64; do
+    lipo "$APP/Contents/MacOS/QuotaCanary" -verify_arch "$ARCH" || fail "missing architecture $ARCH"
+  done
 done
 # This app contains no frameworks or links. Compare bytes and executable bits
 # of every bundled entry, and reject additional launchable payloads at the root.

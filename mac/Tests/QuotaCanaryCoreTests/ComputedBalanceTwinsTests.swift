@@ -53,7 +53,7 @@ private let all: [ProviderID] = [.ahrefs, .diffbot, .netnut]
 
 /// A body that parses but has nothing usable, and the field it names.
 private let missing: [ProviderID: (body: String, field: String)] = [
-  .ahrefs: (#"{"limits_and_usage":{"units_limit_workspace":null,"units_limit_api_key":""}}"#, "units_limit_workspace"),
+  .ahrefs: (#"{"limits_and_usage":{"units_limit_workspace":null,"units_limit_api_key":null}}"#, "units_limit_workspace"),
   .diffbot: (#"{"planStart":"2026-07-28","usage":[]}"#, "planCredits"),
   .netnut: (#"{"data":[{"total_gb_used":3}]}"#, "plan_gb"),
 ]
@@ -92,11 +92,13 @@ private let missing: [ProviderID: (body: String, field: String)] = [
     #expect(try await read(.ahrefs, body: tie).0.get() == [PoolBalance(pool: capped(Ahrefs.unitsPool, 100), balance: 50)])
   }
 
-  @Test func ahrefsClampsAtZeroAndTreatsMissingUsageAsNothingUsed() async throws {
+  @Test func ahrefsClampsAtZeroAndRequiresUsageForEachPositiveLimit() async throws {
     let over = #"{"limits_and_usage":{"units_limit_workspace":1000,"units_usage_workspace":1500}}"#
     #expect(try await read(.ahrefs, body: over).0.get() == [PoolBalance(pool: capped(Ahrefs.unitsPool, 1000), balance: 0)])
     let noUsage = #"{"limits_and_usage":{"units_limit_api_key":"500"}}"#
-    #expect(try await read(.ahrefs, body: noUsage).0.get() == [PoolBalance(pool: capped(Ahrefs.unitsPool, 500), balance: 500)])
+    #expect(await read(.ahrefs, body: noUsage).0.error == .missingField("units_usage_api_key"))
+    let partial = #"{"limits_and_usage":{"units_limit_workspace":500,"units_usage_workspace":10,"units_limit_api_key":5}}"#
+    #expect(await read(.ahrefs, body: partial).0.error == .missingField("units_usage_api_key"))
     // A limit of 0 is a real zero balance with no cap.
     let zero = #"{"limits_and_usage":{"units_limit_workspace":0}}"#
     #expect(try await read(.ahrefs, body: zero).0.get() == [PoolBalance(pool: Ahrefs.unitsPool, balance: 0)])
@@ -164,11 +166,13 @@ private let missing: [ProviderID: (body: String, field: String)] = [
       == [PoolBalance(pool: capped(Diffbot.creditsPool, 1000), balance: 985)])
   }
 
-  @Test func diffbotReadsAnEmptyUsageArrayAsNothingUsedAndSkipsBadRows() async throws {
+  @Test func diffbotAcceptsEmptyUsageButRequiresReadableRows() async throws {
     #expect(try await read(.diffbot, body: #"{"planCredits":10000,"planStart":"2026-07-28","usage":[]}"#).0.get()
       == [PoolBalance(pool: capped(Diffbot.creditsPool, 10_000), balance: 10000)])
     let rows = #"{"planCredits":"500","planStart":"2026-07-01","usage":[{"date":"2026-07-02","credits":null},{"credits":9},"x",{"date":"2026-07-03","credits":"20"}]}"#
-    #expect(try await read(.diffbot, body: rows).0.get() == [PoolBalance(pool: capped(Diffbot.creditsPool, 500), balance: 480)])
+    #expect(await read(.diffbot, body: rows).0.error == .missingField("usage.credits"))
+    let undated = #"{"planCredits":500,"planStart":"2026-07-01","usage":[{"credits":9}]}"#
+    #expect(await read(.diffbot, body: undated).0.error == .missingField("usage.date"))
   }
 
   @Test func diffbotNamesTheMissingField() async {
@@ -201,9 +205,8 @@ private let missing: [ProviderID: (body: String, field: String)] = [
   @Test func netNutReadsAZeroPlanAsNoCap() async throws {
     #expect(try await read(.netnut, body: #"{"data":[{"plan_gb":0,"total_gb_used":2}]}"#).0.get()
       == [PoolBalance(pool: NetNut.bandwidthPool, balance: -2)])
-    // A present plan_gb on any row anchors the pool even when used is absent.
-    #expect(try await read(.netnut, body: #"{"data":[{"plan_gb":20}]}"#).0.get()
-      == [PoolBalance(pool: capped(NetNut.bandwidthPool, 20), balance: 20)])
+    let partial = #"{"data":[{"plan_gb":10,"total_gb_used":1},{"plan_gb":20}]}"#
+    #expect(await read(.netnut, body: partial).0.error == .missingField("total_gb_used"))
     #expect(await read(.netnut, body: #"{"data":[]}"#).0.error == .missingField("plan_gb"))
     #expect(await read(.netnut, body: #"{"other":1}"#).0.error == .missingField("plan_gb"))
   }

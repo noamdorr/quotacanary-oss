@@ -9,6 +9,22 @@ migration under **Upgrade notes**. Always run the migration step after updating.
 
 ## [Unreleased]
 
+## [1.2.14] - 2026-12-30
+
+Mac app 0.1.13. The public mirror carries the exact `mac/` source the download
+was built from.
+
+### Fixed
+- Mac 0.1.13 keeps the last good balance visible when usage is unreadable or a watched balance disappears. It flags stopped checks and avoids sending new alerts from stale readings.
+- Hunter accounts with shared credits show one balance. Accounts with separate limits still show searches and verifications.
+- First launch opens the stack if the menu cannot open. Both setup paths show notification status and wait for your balance choices before alerting.
+
+### Security
+- Updated the web app's locked production dependencies to clear six `npm audit` findings.
+
+### Upgrade notes
+- Self-hosters: run `npm ci` after updating. No new migration or environment variable.
+
 ## [1.2.13] - 2026-11-12
 
 Mac app 0.1.12. The public mirror carries the exact `mac/` source the download

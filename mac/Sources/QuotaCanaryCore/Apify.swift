@@ -40,10 +40,12 @@ public enum Apify: HandWrittenProvider {
   public static func parseLimits(_ response: HTTPResponse, included: Double) throws -> [PoolBalance] {
     let data = try object(response)["data"] as? [String: Any]
     let current = data?["current"] as? [String: Any]
-    let used = ProviderJSON.finiteOrNil(current?["monthlyUsageUsd"]) ?? 0
+    guard let remaining = ProviderJSON.remaining(limit: included, usage: current?["monthlyUsageUsd"]) else {
+      throw ProviderReadError.missingField("data.current.monthlyUsageUsd")
+    }
     var pool = usagePool
     pool.cap = included
-    return [PoolBalance(pool: pool, balance: max(included - used, 0))]
+    return [PoolBalance(pool: pool, balance: max(remaining, 0))]
   }
 
   private static func get(_ url: URL, headers: [String: String], transport: ProviderTransport) async throws -> HTTPResponse {

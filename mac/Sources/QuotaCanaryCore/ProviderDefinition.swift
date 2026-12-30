@@ -1,5 +1,31 @@
 import Foundation
 
+/// Keep the reason for omitted balances until the connection can compare
+/// them with its watch list. Only the actual samples enter history.
+public struct ProviderReply: Sendable {
+  let balances: [PoolBalance]
+  var unreadable: [String: String] = [:] // credit type to the missing usage field
+  var excluded: Set<String> = [] // Apollo also lists extras outside the plan
+
+  /// A zero-only Apollo reply can retire a known allowance on refresh,
+  /// but is not usable by itself for a new connection.
+  func standaloneBalances(for provider: ProviderID) throws -> [PoolBalance] {
+    if provider == .apollo && !balances.contains(where: { $0.pool.cap != 0 }) {
+      throw ProviderReadError.missingField("credit_usage_stats")
+    }
+    return balances
+  }
+
+  /// A new credential has no prior samples to fall back on.
+  func validatedBalances(for provider: ProviderID) throws -> [PoolBalance] {
+    if let field = unreadable.values.sorted().first {
+      throw MonitorError.provider(provider, .missingField(field))
+    }
+    do { return try standaloneBalances(for: provider) }
+    catch let error as ProviderReadError { throw MonitorError.provider(provider, error) }
+  }
+}
+
 /// One provider in one place: what the picker shows, where "Top up" goes,
 /// which pools a connection expects, what a new connection starts with,
 /// what the connect form asks for, and how a balance is read. Two adapters
@@ -7,6 +33,7 @@ import Foundation
 /// (`init(_:)` over `HandWrittenProvider`). `ProviderRegistry` holds the list.
 public struct ProviderDefinition: Sendable {
   public typealias Read = @Sendable (_ key: String, _ transport: ProviderTransport) async throws -> [PoolBalance]
+  typealias ReplyReader = @Sendable (_ key: String, _ transport: ProviderTransport) async throws -> ProviderReply
 
   public let id: ProviderID
   /// Display name, also used in error copy.
@@ -23,7 +50,11 @@ public struct ProviderDefinition: Sendable {
   public let credentialFields: [CredentialField]
   /// One line under a connected provider's rows, when it has one.
   public let note: String?
-  public let read: Read
+  let readReply: ReplyReader
+
+  public var read: Read {
+    { key, transport in try await readReply(key, transport).standaloneBalances(for: id) }
+  }
 
   /// The catalog carries no thresholds yet (QUO-193), so its entries get the
   /// web's common 500 / 1500 for credits and OpenRouter's 5 / 15 for dollar
@@ -46,7 +77,7 @@ public struct ProviderDefinition: Sendable {
     defaultSettings = entry.pools.first?.unit == .usd ? Self.dollarDefaults : Self.creditsDefaults
     credentialFields = []
     note = Self.catalogNotes[id]
-    read = { key, transport in try await CatalogProvider.read(entry, key: key, transport: transport) }
+    readReply = { key, transport in try await CatalogProvider.readReply(entry, key: key, transport: transport) }
   }
 
   public init(_ provider: any HandWrittenProvider.Type) {
@@ -57,13 +88,13 @@ public struct ProviderDefinition: Sendable {
     defaultSettings = provider.defaultSettings
     credentialFields = provider.fields
     note = provider.note
-    read = Self.reader(provider)
+    readReply = Self.reader(provider)
   }
 
   /// Opens the existential so the closure captures the type, not a boxed
   /// metatype (which is not Sendable).
-  private static func reader<P: HandWrittenProvider>(_: P.Type) -> Read {
-    { key, transport in try await P.read(key: key, transport: transport) }
+  private static func reader<P: HandWrittenProvider>(_: P.Type) -> ReplyReader {
+    { key, transport in try await P.readReply(key: key, transport: transport) }
   }
 }
 
@@ -83,9 +114,14 @@ public protocol HandWrittenProvider: SendableMetatype {
   static var fields: [CredentialField] { get }
   static var note: String? { get }
   static func read(key: String, transport: ProviderTransport) async throws -> [PoolBalance]
+  static func readReply(key: String, transport: ProviderTransport) async throws -> ProviderReply
 }
 
 public extension HandWrittenProvider {
+  static func readReply(key: String, transport: ProviderTransport) async throws -> ProviderReply {
+    ProviderReply(balances: try await read(key: key, transport: transport))
+  }
+
   static var fields: [CredentialField] { [] }
   static var note: String? { nil }
 }

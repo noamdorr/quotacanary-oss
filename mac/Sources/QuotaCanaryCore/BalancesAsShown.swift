@@ -9,6 +9,8 @@ public struct BalancesAsShown: Sendable {
   public let local: [Connection]
   /// Local connections whose latest check failed.
   public let failingIDs: Set<String>
+  /// Failures which also affect the balances present in the latest reply.
+  private let wholeConnectionFailures: Set<String>
   private let health: [String: ConnectionHealth]
   private let errors: [String: String]
   private let lastErrors: [String: MonitorError]
@@ -23,7 +25,11 @@ public struct BalancesAsShown: Sendable {
     self.health = health
     self.errors = errors
     self.lastErrors = lastErrors
-    failingIDs = Self.failing(local, health: health, errors: errors)
+    let failing = Self.failing(local, health: health, errors: errors)
+    failingIDs = failing
+    wholeConnectionFailures = Set(local.filter {
+      failing.contains($0.id) && !$0.onlyMissingBalances(error: lastErrors[$0.id], message: errors[$0.id])
+    }.map(\.id))
   }
 
   /// A connection is failing when its scheduled check failed, or, before the
@@ -33,11 +39,13 @@ public struct BalancesAsShown: Sendable {
     _ connections: [Connection], health: [String: ConnectionHealth], errors: [String: String]
   ) -> Set<String> {
     Set(connections.filter { connection in
+      if connection.hasMissingBalances { return true }
       switch health[connection.id] {
       case .failed: return true
       case .ok: return false
       case .checking, .offline, nil:
         return errors[connection.id] != nil || connection.monitoring.consecutiveFailures > 0
+          || connection.monitoring.hasLocalFailure
       }
     }.map(\.id))
   }
@@ -47,14 +55,16 @@ public struct BalancesAsShown: Sendable {
   public func isFailing(_ connection: Connection) -> Bool { failingIDs.contains(connection.id) }
 
   public func health(of connection: Connection) -> MonitoringHealth {
-    .local(connection, failing: isFailing(connection))
+    if case .offline = health[connection.id] { return .offline(lastGood: connection.lastGoodCheck) }
+    return .local(connection, failing: isFailing(connection))
   }
 
   /// The panel header's one freshness line.
   public func freshness(isBusy: Bool) -> PanelFreshness {
-    PanelFreshness.of(
-      connections: local, failingIDs: failingIDs, isBusy: isBusy,
-      anyOffline: health.values.contains { if case .offline = $0 { return true }; return false }
+    let offline = local.filter { if case .offline = health[$0.id] { return true }; return false }
+    return PanelFreshness.of(
+      connections: offline.isEmpty ? local : offline, failingIDs: failingIDs, isBusy: isBusy,
+      anyOffline: !offline.isEmpty
     )
   }
 
@@ -79,7 +89,8 @@ public struct BalancesAsShown: Sendable {
     Set(local.filter { connection in
       guard isFailing(connection) else { return false }
       if let error = lastErrors[connection.id], CheckFailureReason(error)?.isCredentialProblem == true { return true }
-      return connection.monitoring.credentialAlertSent
+      return connection.monitoring.localIncident?.stopped == true
+        || connection.monitoring.credentialAlertSent
         || connection.monitoring.consecutiveFailures >= MonitoringDecider.failureThreshold
     }.map(\.id))
   }
@@ -150,7 +161,7 @@ public struct BalancesAsShown: Sendable {
   public var panel: Panel {
     let ranked = ConnectionPresentation.ranked(local, failingIDs: failingIDs)
     let needsAttention = { (connection: Connection) in
-      connection.poolRows.contains(where: \.alerts) || self.isFailing(connection)
+      connection.poolRows.contains { $0.alerts || $0.needsWarningReview } || self.isFailing(connection)
     }
     let attentionLocal = ranked.filter(needsAttention)
     let quietLocal = ranked.filter { !needsAttention($0) }
@@ -159,18 +170,20 @@ public struct BalancesAsShown: Sendable {
       if isFailing(connection) {
         attention.append(.localFailure(LocalFailure(
           connection: connection, health: health[connection.id],
-          reason: errors[connection.id] ?? Copy.stackFailing,
-          detail: Self.compactFailure(lastErrors[connection.id])
+          reason: errors[connection.id] ?? (connection.hasMissingBalances ? Copy.missingBalance : Copy.stackFailing),
+          detail: connection.hasMissingBalances && lastErrors[connection.id] == nil
+            ? Copy.compactMissingBalance : Self.compactFailure(lastErrors[connection.id])
         )))
       }
-      // The same balances the bird counts, so a coloured bird is explained here (QUO-449).
-      attention += ConnectionPresentation.rankedPools(connection.poolRows).filter(\.warns)
+      // Show the missing row even when its last known amount was healthy.
+      attention += ConnectionPresentation.rankedPools(connection.poolRows)
+        .filter { $0.warns || $0.missing || $0.needsWarningReview }
         .map { .local(connection, $0, extra: 0) }
     }
     let quiet: [PanelLine] = quietLocal.compactMap { connection in
       ConnectionPresentation.summaryRow(connection.poolRows).map { .local(connection, $0, extra: connection.poolRows.count - 1) }
     }
-    let allHealthy = ConnectionPresentation.allHealthy(quietLocal)
+    let allHealthy = quietLocal.allSatisfy { health(of: $0).isTrusted } && ConnectionPresentation.allHealthy(quietLocal)
     return Panel(
       attention: attention, quiet: quiet, quietCount: quietLocal.count,
       quietHeading: Self.quietHeading(allHealthy: allHealthy, afterAttention: !attention.isEmpty)
@@ -191,6 +204,7 @@ public struct BalancesAsShown: Sendable {
   /// The short failure word on a failing connection's panel line.
   static func compactFailure(_ error: MonitorError?) -> String {
     switch error {
+    case .provider(_, .missingWatchedBalance): return Copy.compactMissingBalance
     case .provider(_, .keyRejected): return Copy.compactKeyRejected
     case .provider(_, .keyLacksScope): return Copy.compactKeyPermissions
     case .provider(_, .rateLimited): return Copy.compactRateLimited
@@ -209,14 +223,23 @@ public struct BalancesAsShown: Sendable {
   /// The stack window's rows matching the search and filter, one group per
   /// connection with the worst connection first (QUO-463).
   public func stackItems(query: String = "", filter: ConnectionFilter = .all) -> [StackItem] {
-    let localItems = ConnectionPresentation.balances(local, query: query, filter: filter, failingIDs: failingIDs)
-      .map(StackItem.local)
-    return localItems
+    ConnectionPresentation.balances(
+      local, query: query, filter: filter, failingIDs: failingIDs,
+      missingOnly: failingIDs.subtracting(wholeConnectionFailures)
+    ).map(StackItem.local)
+  }
+
+  public func health(of connection: Connection, row: PoolRow) -> MonitoringHealth {
+    if case .offline = health[connection.id] {
+      return .offline(lastGood: row.missing ? row.lastGoodAt : connection.lastReading?.checkedAt)
+    }
+    return .local(connection, row: row, failing: wholeConnectionFailures.contains(connection.id))
   }
 
   public func health(of item: StackItem) -> MonitoringHealth {
     switch item {
-    case let .local(balance): return health(of: balance.connection)
+    case let .local(balance):
+      return health(of: balance.connection, row: balance.row)
     }
   }
 }

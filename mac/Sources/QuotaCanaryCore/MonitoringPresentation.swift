@@ -13,6 +13,9 @@ public enum MonitoringHealth: Equatable, Sendable {
   /// This connection's latest check failed; the number is from `lastGood`.
   case checkFailed(lastGood: Date?)
 
+  /// No connection to the network. This does not count as a failed request.
+  case offline(lastGood: Date?)
+
   public var isTrusted: Bool {
     if case .current = self { return true }
     return false
@@ -20,14 +23,30 @@ public enum MonitoringHealth: Equatable, Sendable {
 
   /// A local balance: `failing` is the connection's latest check result.
   public static func local(_ connection: Connection, failing: Bool) -> MonitoringHealth {
-    let at = connection.lastReading?.checkedAt
+    let at = connection.lastGoodCheck
     return failing ? .checkFailed(lastGood: at) : .current(checkedAt: at)
+  }
+
+  /// A complete sibling keeps its own check time during a partial response.
+  public static func local(_ connection: Connection, row: PoolRow, failing: Bool) -> MonitoringHealth {
+    if row.missing { return .checkFailed(lastGood: row.lastGoodAt) }
+    let date = connection.lastReading?.checkedAt
+    if failing { return .checkFailed(lastGood: date) }
+    return .current(checkedAt: date)
+  }
+
+  public var readingDate: Date? {
+    switch self {
+    case let .current(date), let .checkFailed(date), let .offline(date): return date
+    }
   }
 
   /// The persistent cue beside the connection name; nil while checks work.
   public func cue(_ relative: (Date) -> String) -> String? {
     switch self {
     case .current: return nil
+    case let .offline(lastGood):
+      return lastGood.map { Copy.offlineLastGoodCheck(relative($0)) } ?? Copy.offlineNotCheckedYet
     case let .checkFailed(lastGood): return Copy.checkFailedCue(lastGood.map(relative))
     }
   }
@@ -36,7 +55,7 @@ public enum MonitoringHealth: Equatable, Sendable {
   public func accessibilityPhrase(_ relative: (Date) -> String) -> String {
     switch self {
     case let .current(at): return at.map { Copy.checked(relative($0)) } ?? Copy.notCheckedYet
-    case .checkFailed: return cue(relative) ?? ""
+    case .checkFailed, .offline: return cue(relative) ?? ""
     }
   }
 
@@ -62,7 +81,7 @@ public enum PanelFreshness: Equatable, Sendable {
   ) -> PanelFreshness {
     if isBusy { return .checking }
     guard let date = ConnectionPresentation.oldestSuccessfulCheck(connections, failingIDs: failingIDs) else {
-      guard let lastGood = connections.compactMap({ $0.lastReading?.checkedAt }).max() else { return .noGoodCheckYet }
+      guard let lastGood = connections.compactMap({ $0.lastGoodCheck }).max() else { return .noGoodCheckYet }
       return anyOffline ? .offline(lastGood: lastGood) : .lastGood(lastGood)
     }
     return anyOffline ? .offline(lastGood: date) : .checked(date)

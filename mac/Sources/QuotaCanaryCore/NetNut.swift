@@ -41,13 +41,19 @@ public enum NetNut: HandWrittenProvider {
     guard let json = try? JSONSerialization.jsonObject(with: response.body) else {
       throw ProviderReadError.notJSON
     }
-    let rows = ((json as? [String: Any])?["data"] as? [Any])?.compactMap { $0 as? [String: Any] } ?? []
+    let rows = (json as? [String: Any])?["data"] as? [[String: Any]] ?? []
     // The plan figures anchor the pool; none present means no usable limit.
     guard rows.contains(where: { ProviderJSON.finiteOrNil($0["plan_gb"]) != nil }) else {
       throw ProviderReadError.missingField("plan_gb")
     }
     let plan = rows.reduce(0) { $0 + (ProviderJSON.finiteOrNil($1["plan_gb"]) ?? 0) }
-    let used = rows.reduce(0) { $0 + (ProviderJSON.finiteOrNil($1["total_gb_used"]) ?? 0) }
+    let used = try rows.reduce(0.0) { sum, row in
+      guard let usage = ProviderJSON.finiteOrNil(row["total_gb_used"]) else {
+        throw ProviderReadError.missingField("total_gb_used")
+      }
+      return sum + usage
+    }
+    guard (plan - used).isFinite else { throw ProviderReadError.missingField("total_gb_used") }
     var pool = bandwidthPool
     if plan > 0 { pool.cap = plan }
     return [PoolBalance(pool: pool, balance: plan - used)]

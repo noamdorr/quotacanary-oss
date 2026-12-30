@@ -49,7 +49,7 @@ public enum ConnectionPresentation {
   /// shows only that pool. At-risk filtering never includes healthy siblings.
   public static func filtered(
     _ connections: [Connection], query: String = "", filter: ConnectionFilter = .all,
-    failingIDs: Set<String> = []
+    failingIDs: Set<String> = [], missingOnly: Set<String> = []
   ) -> [PresentedConnection] {
     let query = normalized(query.trimmingCharacters(in: .whitespacesAndNewlines))
     return ranked(connections, failingIDs: failingIDs).compactMap { connection in
@@ -57,6 +57,7 @@ public enum ConnectionPresentation {
       var rows = rankedPools(connection.poolRows)
       // Muted at-risk balances too, as the bird counts them (QUO-449).
       if filter == .atRisk { rows = rows.filter(\.warns) }
+      if filter == .failing && missingOnly.contains(connection.id) { rows = rows.filter(\.missing) }
       let matchesConnection = query.isEmpty || normalized(connection.name).contains(query)
         || normalized(connection.provider.displayName).contains(query)
       if !matchesConnection { rows = rows.filter { normalized($0.pool.label).contains(query) } }

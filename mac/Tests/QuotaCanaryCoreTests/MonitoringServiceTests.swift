@@ -73,6 +73,15 @@ func monitorError(_ body: () async throws -> Void) async -> MonitorError? {
     #expect(h.store.bytes == nil)
   }
 
+  @Test func connectWithUnreadableUsageStoresNothing() async {
+    let h = Harness([.respond(status: 200, body: #"{"data":{"total_credits":100,"total_usage":null}}"#)])
+    let error = await monitorError { try await h.service.connect(provider: .openrouter, key: secret) }
+    #expect(error == .provider(.openrouter, .missingField("data.total_usage")))
+    #expect(error?.message == Copy.unexpectedResponse("OpenRouter"))
+    #expect(h.credentials.items.isEmpty)
+    #expect(h.store.bytes == nil)
+  }
+
   @Test func connectWithRejectedKeyStoresNothing() async {
     let h = Harness([.respond(status: 401, body: "{}")])
     let error = await monitorError { try await h.service.connect(provider: .openrouter, key: secret) }
@@ -259,7 +268,7 @@ private func key(_ connectionID: String, _ creditType: String) -> PoolKey {
     #expect(h.hunter.requests.first?.headers["Authorization"] == "Bearer \(hunterKey)")
     let rows = connection.poolRows
     #expect(rows.map(\.pool.creditType) == ["searches", "verifications"])
-    #expect(rows.map(\.pool.unit) == [.credits, .credits])
+    #expect(rows.map(\.pool.unit) == [.requests, .requests])
     #expect(rows.map(\.balance) == [0, 520])
     // Zero-cap searches: not in plan, never "empty", never alerting.
     #expect(rows.map(\.status) == [.unavailable, .healthy]) // 520 of 1000: default low is 200 (QUO-441)

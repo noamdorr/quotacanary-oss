@@ -55,6 +55,7 @@ public enum AlertDecider {
   ///   the pool, so the reading that ends a mute alerts as a new incident;
   /// - unmonitored, unavailable (not in plan) or unknown: nothing, mark kept.
   public static func decide(mark: AlertSeverity, row: PoolRow) -> AlertDecision {
+    if row.missing { return AlertDecision(notify: nil, mark: mark) }
     if row.status == .healthy || row.muted { return AlertDecision(notify: nil, mark: .none) }
     guard row.settings.monitored, let severity = AlertSeverity(status: row.status) else {
       return AlertDecision(notify: nil, mark: mark)
@@ -330,7 +331,7 @@ public final class NotificationSettings {
     switch permission {
     case .allowed: return Copy.alertsAllowed
     case .denied: return Copy.alertsDenied
-    case .notAsked: return Copy.alertsNotAsked
+    case .notAsked: return promptAnswered ? Copy.alertsSkipped : Copy.alertsNotAsked
     case .unavailable: return Copy.alertsUnavailable
     }
   }

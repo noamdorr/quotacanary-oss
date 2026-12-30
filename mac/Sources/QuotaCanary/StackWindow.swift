@@ -35,6 +35,28 @@ final class StackWindowState {
   }
 }
 
+/// Use an AppKit button so the launch check can inspect and press the
+/// actual control even when another app owns the first mouse click.
+private struct EmptyStackAction: NSViewRepresentable {
+  let model: AppModel
+
+  @MainActor final class Coordinator: NSObject {
+    let model: AppModel
+    init(_ model: AppModel) { self.model = model }
+    @objc func addConnection() { model.beginAdding(on: .window) }
+  }
+
+  func makeCoordinator() -> Coordinator { Coordinator(model) }
+
+  func makeNSView(context: Context) -> NSButton {
+    NSButton(title: Copy.addConnectionButton, target: context.coordinator, action: #selector(Coordinator.addConnection))
+  }
+
+  func updateNSView(_ button: NSButton, context: Context) {
+    button.isEnabled = !model.isBusy
+  }
+}
+
 /// A retained AppKit window gives this accessory app one predictable full window.
 @MainActor
 enum StackWindow {
@@ -161,13 +183,20 @@ struct StackView: View {
           // Folds away at narrow widths so every column stays in view (QUO-269).
           if state.inspectorOverride ?? byDefault {
             Divider()
-            inspector(presented).frame(width: StackLayout.inspectorWidth)
+            inspector(presented, shown: shown).frame(width: StackLayout.inspectorWidth)
           }
         }
         .onChange(of: byDefault, initial: true) { _, value in
           if inspectorByDefault != value { state.inspectorOverride = nil }
           inspectorByDefault = value
         }
+      }
+
+      if model.hasAnyConnection, model.addingOn == nil {
+        Divider()
+        MonitoringSetup(model: model)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(.horizontal, 16).padding(.vertical, 8)
       }
     }
     // Hosting otherwise replaces the AppKit minimum with the toolbar's intrinsic size.
@@ -263,7 +292,7 @@ struct StackView: View {
                     switch item {
                     case let .local(balance):
                       BalanceTableRow(
-                        item: balance, eta: eta, failing: shown.isFailing(balance.connection),
+                        item: balance, eta: eta, health: shown.health(of: item),
                         selected: state.selection == item.id
                       )
                     }
@@ -311,7 +340,11 @@ struct StackView: View {
                     }
                   }
                 } description: {
-                  Text(model.hasAnyConnection ? Copy.stackNoMatchesNote : Copy.stackEmptyNote)
+                  if model.hasAnyConnection { Text(Copy.stackNoMatchesNote) }
+                } actions: {
+                  if !model.hasAnyConnection {
+                    EmptyStackAction(model: model).fixedSize()
+                  }
                 }
               }
             }
@@ -341,11 +374,11 @@ struct StackView: View {
     state.selection = presented[min(presented.count - 1, max(0, current + offset))].id
   }
 
-  @ViewBuilder private func inspector(_ presented: [StackItem]) -> some View {
+  @ViewBuilder private func inspector(_ presented: [StackItem], shown: BalancesAsShown) -> some View {
     if let item = presented.first(where: { $0.id == state.selection }) {
       switch item {
       case let .local(balance): BalanceInspector(
-        model: model, item: balance, drafts: state.drafts, connectionExpanded: state.connectionSettingsExpanded,
+        model: model, item: balance, health: shown.health(of: item), drafts: state.drafts, connectionExpanded: state.connectionSettingsExpanded,
         fieldRequest: $state.connectionFieldRequest
       ).id(item.id)
       }
@@ -377,7 +410,7 @@ private struct BalanceTableHeader: View {
 private struct BalanceTableRow: View {
   let item: PresentedBalance
   let eta: BurnEta?
-  let failing: Bool
+  let health: MonitoringHealth
   let selected: Bool
   @Environment(\.referenceDate) private var referenceDate
 
@@ -391,8 +424,17 @@ private struct BalanceTableRow: View {
           // Connection-level, so once per group (QUO-463).
           if item.isFirstInGroup {
             Text(item.connection.name).lineLimit(1).truncationMode(.middle) // keeps a distinguishing suffix (QUO-269)
-            // Beside the name, so it shows without scrolling to Checked (QUO-262).
-            CheckCue(health: .local(item.connection, failing: failing))
+          }
+          if item.row.missing {
+            Label(Copy.compactMissingBalance, systemImage: "clock.badge.exclamationmark")
+              .font(.caption).foregroundStyle(StatusIndicator.checkFailedTextColor)
+          } else if item.isFirstInGroup {
+            if case .offline = health {
+              Label(Copy.oldBalanceNote, systemImage: "wifi.slash")
+                .font(.caption).foregroundStyle(StatusIndicator.checkFailedTextColor)
+            } else {
+              CheckCue(health: health)
+            }
           }
           NotMonitoredCue(row: item.row)
           MutedCue(row: item.row, symbol: false)
@@ -416,10 +458,8 @@ private struct BalanceTableRow: View {
       Text(item.row.status == .unavailable ? "" : Format.balance(item.row.settings.low, unit: item.row.pool.unit))
         .monospacedDigit().fixedSize().frame(width: 74, alignment: .trailing)
       TimelineView(.periodic(from: .now, by: 30)) { context in
-        let time = item.connection.lastReading.map {
-          ConnectedView.relative($0.checkedAt, now: referenceDate ?? context.date)
-        } ?? Copy.notCheckedYet
-        Text(failing ? Copy.failingChecked(time) : time)
+        let time = health.readingDate.map { ConnectedView.relative($0, now: referenceDate ?? context.date) }
+        Text(time.map { health.isTrusted ? $0 : Copy.lastGoodShort($0) } ?? Copy.notCheckedYet)
           .font(.caption).foregroundStyle(.secondary)
           .frame(width: 96, alignment: .leading)
       }
@@ -474,17 +514,19 @@ struct BalanceMeter: View {
 private struct BalanceInspector: View {
   var model: AppModel
   let item: PresentedBalance
+  let health: MonitoringHealth
   let drafts: DraftStore
   @State private var connectionExpanded: Bool
   @Binding private var fieldRequest: ConnectionField?
   @State private var fieldFocus: ConnectionFieldFocus?
 
   init(
-    model: AppModel, item: PresentedBalance, drafts: DraftStore, connectionExpanded: Bool = false,
+    model: AppModel, item: PresentedBalance, health: MonitoringHealth, drafts: DraftStore, connectionExpanded: Bool = false,
     fieldRequest: Binding<ConnectionField?>
   ) {
     self.model = model
     self.item = item
+    self.health = health
     self.drafts = drafts
     _connectionExpanded = State(initialValue: connectionExpanded)
     _fieldRequest = fieldRequest
@@ -525,7 +567,7 @@ private struct BalanceInspector: View {
   // MARK: 1. The selected balance and its connection
 
   private var balance: some View {
-    let record = model.monitor.record(for: item.connection.id)
+    let record = model.monitor.record(for: item)
     return VStack(alignment: .leading, spacing: 8) {
       HStack(alignment: .firstTextBaseline, spacing: 8) {
         Text(item.row.pool.label).font(.headline).fixedSize(horizontal: false, vertical: true)
@@ -533,13 +575,18 @@ private struct BalanceInspector: View {
         StatusCue(row: item.row)
       }
       ConnectionTitle(connection: item.connection, font: .callout).foregroundStyle(.secondary)
-      HealthLine(connection: item.connection, health: record.health)
-      ErrorLine(message: record.message)
+      if item.row.missing {
+        CheckCue(health: health)
+        ErrorLine(message: record.message ?? Copy.missingBalance)
+      } else {
+        HealthLine(connection: item.connection, health: record.health)
+        ErrorLine(message: record.message)
+      }
       if record.error?.offersKeyReplacement == true {
         Button(Copy.replaceKeyButton) { focus(.key) }
       }
       LastCheckNote(record: record.message == nil ? nil : record.lastCheck)
-      FailureStreakNote(connection: item.connection)
+      if !item.connection.monitoring.lastCheckMissedBalance { FailureStreakNote(connection: item.connection) }
       Text(PoolRowView.amount(item.row)).font(.title2.monospacedDigit()).fixedSize(horizontal: false, vertical: true)
       BalanceMeter(row: item.row)
       BalanceSparkline(points: model.sparkline(for: item.id), status: item.row.status)
@@ -587,7 +634,7 @@ private struct BalanceInspector: View {
         Text(Copy.unavailableHint).font(.caption).foregroundStyle(.secondary)
       } else {
         // Saved state, not the draft: says what is in effect now.
-        if !item.row.settings.monitored {
+        if !item.row.settings.monitored && !item.row.needsWarningReview {
           Text(Copy.warningsOff).font(.caption).foregroundStyle(.secondary)
         }
         PoolThresholdSettings(model: model, store: drafts, selectedBalance: item.id)

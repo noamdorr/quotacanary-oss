@@ -6,11 +6,7 @@ import QuotaCanaryCore
 @MainActor
 @Observable
 final class AppModel {
-  private(set) var connections: [Connection] = [] {
-    didSet {
-      alertOnNewReadings(since: oldValue) // QUO-131
-    }
-  }
+  private(set) var connections: [Connection] = []
   private(set) var isBusy = false
   /// Connect and load failures (not tied to one connection). Refresh and
   /// remove failures live on each connection's monitoring record (QUO-310).
@@ -63,7 +59,7 @@ final class AppModel {
     set { draft.setName(newValue, suggested: suggestedName) }
   }
   /// A connection just added whose balances are up for choosing (QUO-283).
-  private(set) var watchChoiceID: String?
+  var watchChoiceID: String? { alerts.pendingWatchChoiceID }
   /// Each connection's monitoring record: freshness, last failure, streak,
   /// last check (QUO-310).
   let monitor: ConnectionMonitor
@@ -134,7 +130,15 @@ final class AppModel {
 
   func refreshSystemPermissions() {
     startAtLogin.reload()
-    Task { await notifications.reload() }
+    Task { await reloadNotificationPermission() }
+  }
+
+  func reloadNotificationPermission() async {
+    let previous = notifications.permission
+    await notifications.reload()
+    if previous != .allowed, notifications.permission == .allowed {
+      await alerts.evaluate()
+    }
   }
 
   /// Real stores by default; QUOTACANARY_SYNTHETIC=1 (or =fail) swaps in
@@ -186,10 +190,11 @@ final class AppModel {
       self.providerSearch = ""
       // More than one balance: the form stays up as the checklist (QUO-283).
       if WatchedBalances.offersChoice(fresh) {
-        self.watchChoiceID = fresh.id
+        self.alerts.pendingWatchChoiceID = fresh.id
         // A first-run connect has no surface yet: the panel is the one showing it.
         self.addingOn = self.addingOn ?? .panel
       } else {
+        self.alerts.schedule([fresh.id])
         self.addingOn = nil
       }
     }
@@ -200,7 +205,7 @@ final class AppModel {
   func setWatched(id: String, creditTypes: [String]) -> String? {
     do {
       try service.updateWatched(id: id, creditTypes: creditTypes)
-      alerts.schedule([id]) // a balance shown again alerts on its current reading
+      if id != watchChoiceID { alerts.schedule([id]) }
       return nil
     } catch {
       return (error as? MonitorError)?.message ?? Copy.saveFailed
@@ -211,13 +216,20 @@ final class AppModel {
   func finishWatchChoice(creditTypes: [String]) -> String? {
     guard let id = watchChoiceID else { return nil }
     if let error = setWatched(id: id, creditTypes: creditTypes) { return error }
-    watchChoiceID = nil
+    closeWatchChoice()
     addingOn = nil
     return nil
   }
 
+  /// Done uses the saved selection. Cancel accepts the defaults saved at connect.
+  private func closeWatchChoice() {
+    guard let id = watchChoiceID else { return }
+    alerts.pendingWatchChoiceID = nil
+    alerts.schedule([id])
+  }
+
   func cancelAdding() {
-    watchChoiceID = nil // the defaults saved at connect stand
+    closeWatchChoice()
     addingOn = nil
     draft.reset()
     providerSearch = ""
@@ -253,6 +265,7 @@ final class AppModel {
   func remove(id: String) -> String? {
     do {
       try service.remove(id: id)
+      if id == watchChoiceID { cancelAdding() }
       return nil
     } catch {
       monitor.removeFailed(id: id, error: error)
@@ -290,7 +303,7 @@ final class AppModel {
     draft = ConnectDraft()
     providerSearch = ""
     addingOn = nil
-    watchChoiceID = nil
+    alerts.pendingWatchChoiceID = nil
     alerts.schedule()
     return await notificationCenter.waitUntilCleared() ? nil : Copy.eraseFailed
   }
@@ -374,6 +387,7 @@ final class AppModel {
     do {
       try await service.replaceKey(id: id, key: key)
       monitor.keyReplaced(id: id) // the last failure belonged to the old key
+      alerts.schedule([id])
       return nil
     } catch {
       return (error as? MonitorError)?.message ?? Copy.saveFailed
@@ -409,7 +423,9 @@ extension AppModel {
 
   func assessment(for key: PoolKey) -> BurnAssessment { BurnRate.assess(service.history(for: key)) }
 
-  func eta(for row: PoolRow) -> BurnEta? { PoolEta.of(row, history: service.history(for: row.key), now: service.currentTime) }
+  func eta(for row: PoolRow) -> BurnEta? {
+    row.missing ? nil : PoolEta.of(row, history: service.history(for: row.key), now: service.currentTime)
+  }
 
   func sparkline(for key: PoolKey) -> [HistoryPoint] { service.sparkline(for: key) }
 }
@@ -433,20 +449,6 @@ extension AppModel {
 
   /// Asked once after the first successful connection, before start at login.
   var showsAlertsPrompt: Bool { notifications.showsPrompt(hasConnections: hasAnyConnection) }
-
-  /// Every new reading (connect, scheduled or manual refresh) is evaluated
-  /// once. Settings edits and mark updates carry no new reading, so they
-  /// never trigger a notification on their own.
-  func alertOnNewReadings(since old: [Connection]) {
-    var before: [String: Date?] = [:]
-    for connection in old { before[connection.id] = connection.lastReading?.checkedAt }
-    let changed = connections.filter { connection in
-      guard let at = connection.lastReading?.checkedAt else { return false }
-      guard let previous = before[connection.id] else { return true }
-      return previous != at
-    }.map(\.id)
-    if !changed.isEmpty { alerts.schedule(changed) }
-  }
 
   /// The first-run row and the Settings button. Once allowed, warnings that
   /// were waiting on permission go out.

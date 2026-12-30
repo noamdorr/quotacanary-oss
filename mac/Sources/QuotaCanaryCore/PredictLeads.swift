@@ -51,10 +51,12 @@ public enum PredictLeads: HandWrittenProvider {
     guard let quota = ProviderJSON.finiteOrNil(attributes?["monthly_credits_quota"]) else {
       throw ProviderReadError.missingField("data.attributes.monthly_credits_quota")
     }
-    let used = ProviderJSON.finiteOrNil(attributes?["monthly_credits_used"]) ?? 0
+    guard let remaining = ProviderJSON.remaining(limit: quota, usage: attributes?["monthly_credits_used"]) else {
+      throw ProviderReadError.missingField("data.attributes.monthly_credits_used")
+    }
     var pool = creditsPool
     // Cap 0 means "not in plan" here; a zero quota stays capless.
     if quota > 0 { pool.cap = quota }
-    return [PoolBalance(pool: pool, balance: quota - used)]
+    return [PoolBalance(pool: pool, balance: remaining)]
   }
 }

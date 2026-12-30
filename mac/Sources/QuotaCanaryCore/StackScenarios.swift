@@ -202,6 +202,22 @@ extension StackScenario {
     return StackScenario(connections: Array(connections), history: false)
   }
 
+  /// Only Verifications keeps arriving, while Searches was last seen an hour ago.
+  public static var missingBalance: StackScenario {
+    var searches = ProviderID.hunter.pools[0]
+    var verifications = ProviderID.hunter.pools[1]
+    searches.cap = 10_000
+    verifications.cap = 10_000
+    let now = Scenarios.checkedAt
+    var reading = Reading(balances: [PoolBalance(pool: verifications, balance: 9980)], checkedAt: now)
+    reading.missing = [Reading.LastKnown(value: PoolBalance(pool: searches, balance: 80), checkedAt: now.addingTimeInterval(-3600))]
+    let hunter = Connection(
+      id: "missing-searches", provider: .hunter, name: "Hunter", credentialRef: "missing-searches",
+      lastReading: reading, monitoring: MonitoringState(consecutiveFailures: 3)
+    )
+    return StackScenario(connections: [hunter], history: false)
+  }
+
   /// QUO-449: a Prospeo whose checks have failed three times in a row (the
   /// launch check makes four), balances healthy, beside a healthy OpenRouter.
   /// The bird is gold for the stopped checks alone. No history.

@@ -42,7 +42,9 @@ public enum OpenRouter: HandWrittenProvider {
     guard let total = ProviderJSON.finiteOrNil(data?["total_credits"]) else {
       throw ProviderReadError.missingField("data.total_credits")
     }
-    let used = ProviderJSON.finiteOrNil(data?["total_usage"]) ?? 0
-    return [PoolBalance(pool: creditsPool, balance: total - used)]
+    guard let remaining = ProviderJSON.remaining(limit: total, usage: data?["total_usage"]) else {
+      throw ProviderReadError.missingField("data.total_usage")
+    }
+    return [PoolBalance(pool: creditsPool, balance: remaining)]
   }
 }

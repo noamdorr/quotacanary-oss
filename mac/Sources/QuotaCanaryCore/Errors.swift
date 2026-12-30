@@ -7,6 +7,7 @@ public enum ProviderReadError: Error, Equatable, Sendable {
   case httpStatus(Int)
   case notJSON
   case missingField(String)
+  case missingWatchedBalance
   /// The key is valid but not allowed to read usage (Apollo's 403 for a key
   /// without the credit usage endpoint in its scope).
   case keyLacksScope
@@ -49,6 +50,7 @@ public enum MonitorError: Error, Equatable, Sendable {
       case .unreachable: return Copy.unreachable(name)
       case .keyRejected: return Copy.keyRejected(name)
       case let .httpStatus(status): return Copy.httpStatus(name, status)
+      case .missingWatchedBalance: return Copy.missingBalance
       case .notJSON, .missingField: return Copy.unexpectedResponse(name)
       case .keyLacksScope: return Copy.keyLacksScope(id)
       case .reportedError: return Copy.reportedError(name)

@@ -73,10 +73,189 @@ private final class HealthHarness {
     service.connections.first { $0.id == id }!.monitoring
   }
 
+  var shown: BalancesAsShown {
+    BalancesAsShown(local: service.connections, health: monitor.health, errors: monitor.messages, lastErrors: monitor.errors)
+  }
+
   var sent: [AlertNotification] { center.delivered.filter { $0.id.hasPrefix("quotacanary.monitor.") } }
 }
 
 @MainActor @Suite struct MonitoringHealthTests {
+  @Test(arguments: [true, false])
+  func sustainedLocalFailureWarnsOnceAndRearms(keychain: Bool) async throws {
+    let fifty = http(200, #"{"data":{"total_credits":100,"total_usage":50}}"#)
+    let two = http(200, #"{"data":{"total_credits":100,"total_usage":98}}"#)
+    let h = HealthHarness([fifty, two])
+    h.scheduler.start()
+    let id = try await h.connect()
+    h.credentials.failing = keychain
+    h.store.failSaves = !keychain
+    let expected: MonitorError = keychain ? .credentialReadFailed : .saveFailed
+
+    for tick in 1...(keychain ? 8 : 4) {
+      await h.advance(fifteen)
+      let shown = h.shown
+      #expect(h.state().consecutiveFailures == 0)
+      #expect(h.monitor.errors[id] == expected)
+      #expect(shown.panel.attention.map(\.id) == ["local-failure:" + id])
+      let item = try #require(shown.stackItems(filter: .failing).first)
+      #expect(item.row.balance == 50)
+      #expect(shown.health(of: item) == .checkFailed(lastGood: t0))
+      #expect(shown.birdSeverity == (tick < 3 ? .none : .low))
+      #expect(shown.birdAccessibility.contains(Copy.birdChecksStopped(1)) == (tick >= 3))
+      #expect(h.center.delivered.count == (tick < 3 ? 0 : 1))
+    }
+    let alert = try #require(h.sent.first)
+    #expect(alert.target == NotificationTarget(connectionID: id))
+    #expect(alert.title == "OpenRouter")
+    #expect(alert.body == (keychain ? Copy.monitorKeychain : Copy.monitorStorage))
+    #expect(h.monitor.record(for: id).message == alert.body)
+    #expect(h.monitor.record(for: id).lastCheck == nil)
+    #expect(h.monitor.lastChecks[id]?.status == 200)
+    guard case let .localFailure(line) = h.shown.panel.attention.first else {
+      Issue.record("Missing panel failure")
+      return
+    }
+    #expect(line.reason == alert.body)
+    #expect(line.detail == (keychain ? Copy.compactKeyUnavailable : Copy.compactSaveFailed))
+    #expect(!alert.body.contains(secret) && !alert.body.contains("$"))
+    #expect(try h.store.load().first?.lastReading?.checkedAt == t0)
+
+    h.credentials.failing = false
+    h.store.failSaves = false
+    await h.advance(fifteen)
+    #expect(h.shown.stoppedIDs.isEmpty && h.shown.failingIDs.isEmpty)
+    #expect(h.shown.stackItems().first?.row.balance == 2)
+    #expect(h.shown.birdSeverity == .critical)
+    h.credentials.failing = keychain
+    h.store.failSaves = !keychain
+    for _ in 1...3 { await h.advance(fifteen) }
+    #expect(h.shown.stoppedIDs == [id])
+    #expect(h.shown.birdSeverity == .critical)
+    #expect(h.sent.count == 2)
+  }
+
+  @Test func missingKeySurvivesRelaunchAndReplacementStartsFresh() async throws {
+    let h = HealthHarness([ok])
+    let id = try await h.connect()
+    try h.credentials.delete(ref: id)
+    for _ in 1...2 { await h.check() }
+    try h.relaunch()
+    await h.check()
+    #expect(h.sent.map(\.body) == [Copy.monitorMissingKey])
+    try h.relaunch()
+    h.reachability.isOnline = false
+    await h.check()
+    #expect(h.shown.stoppedIDs == [id])
+    #expect(h.monitor.record(for: id).message == Copy.monitorMissingKey)
+    #expect(h.monitor.errors[id]?.offersKeyReplacement == true)
+    h.reachability.isOnline = true
+    await h.check()
+    #expect(h.sent.count == 1)
+
+    try await h.service.replaceKey(id: id, key: "replacement-fixture")
+    h.monitor.keyReplaced(id: id)
+    #expect(h.shown.stoppedIDs.isEmpty)
+    #expect(h.monitor.messages[id] == nil)
+    #expect(try h.store.load().first?.monitoring == MonitoringState())
+  }
+
+  @Test func sleepingAndOfflineDoNotUseUpLocalGraceOrClearTheCue() async throws {
+    let h = HealthHarness([ok])
+    h.scheduler.start()
+    let id = try await h.connect()
+    h.credentials.failing = true
+    await h.advance(fifteen)
+    h.lifecycle.emit(.willSleep)
+    await h.advance(8 * 3600)
+    h.reachability.isOnline = false
+    h.lifecycle.emit(.reachabilityChanged(online: false))
+    h.lifecycle.emit(.didWake)
+    await h.advance(4 * fifteen)
+    h.reachability.isOnline = true
+    h.lifecycle.emit(.reachabilityChanged(online: true))
+    await h.scheduler.settle()
+    await h.alerts.settle()
+    #expect(h.sent.isEmpty && h.shown.stoppedIDs.isEmpty)
+    await h.advance(fifteen)
+    #expect(h.sent.map(\.body) == [Copy.monitorKeychain])
+    h.reachability.isOnline = false
+    h.lifecycle.emit(.reachabilityChanged(online: false))
+    await h.advance(3 * fifteen)
+    #expect(h.shown.stoppedIDs == [id])
+    #expect(h.monitor.messages[id] == Copy.monitorKeychain)
+    #expect(h.sent.count == 1)
+  }
+
+  @Test func aWriteFailureAcrossSleepDoesNotCount() async throws {
+    let wire = GatedTransport()
+    let h = HealthHarness(transport: wire)
+    let reply = HTTPResponse(status: 200, body: Data(SyntheticBodies.openRouter.utf8))
+    let connecting = Task { try await h.connect() }
+    await yieldUntil { wire.pending == 1 }
+    wire.answer(at: 0, with: .success(reply))
+    let id = try await connecting.value
+    h.store.failSaves = true
+    h.scheduler.request(.manual)
+    await yieldUntil { wire.pending == 1 }
+    h.scheduler.handle(.willSleep)
+    wire.answer(at: 0, with: .success(reply))
+    await h.scheduler.settle()
+    #expect(h.monitor.health[id] == .offline(lastSuccess: t0))
+    #expect(h.state() == MonitoringState())
+  }
+
+  @Test func unsavableWarningRetriesUntilAcceptedAndDoesNotReviveAfterRecovery() async throws {
+    let h = HealthHarness([ok], permission: .denied)
+    let id = try await h.connect()
+    h.store.failSaves = true
+    for _ in 1...3 { await h.check() }
+    #expect(h.alerts.problem == .notSubmitted(.denied))
+    #expect(h.shown.stoppedIDs == [id])
+    #expect(h.center.deliverCalls == 0)
+    h.center.permission = .allowed
+    h.center.failDeliveries = true
+    await h.check()
+    #expect(h.alerts.problem == .failed)
+    h.center.failDeliveries = false
+    h.center.holdDeliveries = true
+    await h.scheduler.check(.manual)
+    await yieldUntil { h.center.heldCount == 1 }
+    await h.scheduler.check(.manual)
+    #expect(h.center.deliverCalls == 2)
+
+    // A second outage starts before the previous handoff completes.
+    h.store.failSaves = false
+    await h.scheduler.check(.manual)
+    #expect(h.alerts.problem == nil)
+    h.store.failSaves = true
+    for _ in 1...2 { await h.scheduler.check(.manual) }
+    h.center.holdDeliveries = false
+    h.center.releaseHeld()
+    await h.alerts.settle()
+    await h.check()
+    await h.check()
+    #expect(h.sent.map(\.body) == [Copy.monitorStorage, Copy.monitorStorage])
+    #expect(h.alerts.problem == nil)
+  }
+
+  @Test func localOutageDoesNotAdvanceOrResetAnExistingProviderStreak() async throws {
+    let h = HealthHarness([ok, http(500)])
+    try await h.connect()
+    for _ in 1...2 { await h.check() }
+    h.credentials.failing = true
+    for _ in 1...3 { await h.check() }
+    #expect(h.state().consecutiveFailures == 2)
+    #expect(h.sent.map(\.body) == [Copy.monitorKeychain])
+    h.credentials.failing = false
+    await h.check()
+    #expect(h.state().consecutiveFailures == 3)
+    #expect(h.sent.last?.body == Copy.monitorFailuresBody(3, Copy.reasonProviderError("OpenRouter")))
+    h.scripted.script([ok])
+    await h.check()
+    #expect(h.state() == MonitoringState())
+  }
+
   @Test func failuresOneThroughFourNotifyOnceAtTheThird() async throws {
     let h = HealthHarness([ok, http(500)])
     try await h.connect()
@@ -159,7 +338,7 @@ private final class HealthHarness {
     let h = HealthHarness(transport: gate)
     let connecting = Task { try await h.connect() }
     await yieldUntil { gate.pending == 1 }
-    gate.answer(at: 0, with: .success(HTTPResponse(status: 200, body: Data(#"{"data":{"total_credits":20}}"#.utf8))))
+    gate.answer(at: 0, with: .success(HTTPResponse(status: 200, body: Data(#"{"data":{"total_credits":20,"total_usage":0}}"#.utf8))))
     _ = try await connecting.value
 
     var check = Task { await h.scheduler.check(.manual) }

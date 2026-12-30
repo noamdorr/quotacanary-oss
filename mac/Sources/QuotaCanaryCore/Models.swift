@@ -92,6 +92,7 @@ public enum CreditUnit: String, Codable, Equatable, Sendable {
   /// added to or compared with dollars.
   case eur
   case credits
+  case requests
   /// Talk time (Apollo's dialer). Never added to or compared with credits.
   case minutes
   /// Data volume (the catalog schema allows it; no bundled tool uses it yet).
@@ -147,6 +148,16 @@ public struct Reading: Codable, Equatable, Sendable {
   enum Limit: Error { case tooManyBalances }
   public var balances: [PoolBalance]
   public var checkedAt: Date
+  /// Kept apart from fresh samples so history never records a carry-forward.
+  struct LastKnown: Codable, Equatable, Sendable {
+    let value: PoolBalance
+    let checkedAt: Date
+    // An explicitly excluded allowance stays unavailable if later omitted.
+    var isGap: Bool { value.pool.cap != 0 }
+  }
+  var missing: [LastKnown]?
+  /// Watched balances for which no amount or date is known.
+  var unmeasured: [Pool]?
 
   public init(balances: [PoolBalance], checkedAt: Date) {
     self.balances = balances
@@ -155,18 +166,22 @@ public struct Reading: Codable, Equatable, Sendable {
 
   public init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
-    var items = try c.nestedUnkeyedContainer(forKey: .balances)
-    var decoded: [PoolBalance] = []
-    while !items.isAtEnd {
-      guard decoded.count < Self.maximumBalances else {
-        throw Limit.tooManyBalances
+    var remaining = Self.maximumBalances
+    func read<T: Decodable>(_ key: CodingKeys) throws -> [T] {
+      var items = try c.nestedUnkeyedContainer(forKey: key)
+      var result: [T] = []
+      while !items.isAtEnd {
+        guard remaining > 0 else { throw Limit.tooManyBalances }
+        remaining -= 1
+        result.append(try items.decode(T.self))
       }
-      decoded.append(try items.decode(PoolBalance.self))
+      return result
     }
-    balances = decoded
+    balances = try read(.balances)
     checkedAt = try c.decode(Date.self, forKey: .checkedAt)
+    if c.contains(.missing) { missing = try read(.missing) }
+    if c.contains(.unmeasured) { unmeasured = try read(.unmeasured) }
   }
-
 }
 
 /// A connection is one named credential set for a provider. The credential
@@ -189,6 +204,9 @@ public struct Connection: Codable, Equatable, Identifiable, Sendable {
   /// The balances shown, in panel, stack and alerts, by `creditType` (QUO-283).
   /// Nil watches every balance, including one a later read adds.
   public var watchedCreditTypes: [String]?
+  /// New Hunter units awaiting a decision. Keep this separate from settings:
+  /// no threshold has been chosen yet, and the two plans can alternate.
+  var pendingWarningReviews: [String] = []
   /// Muted balances by `creditType` (QUO-393). An entry can outlive its mute:
   /// a timed mute that ran out while still alerting stays as the "Back from
   /// mute" marker until the balance is healthy (`dropEndedMutes`).
@@ -235,6 +253,7 @@ public struct Connection: Codable, Equatable, Identifiable, Sendable {
     monitoring = try c.decodeIfPresent(MonitoringState.self, forKey: .monitoring) ?? MonitoringState()
     // State files written before QUO-283 have no `watchedCreditTypes`: everything watched.
     watchedCreditTypes = try c.decodeIfPresent([String].self, forKey: .watchedCreditTypes)
+    pendingWarningReviews = try c.decodeIfPresent([String].self, forKey: .pendingWarningReviews) ?? []
     // State files written before QUO-351 have neither key: nothing muted.
     // A QUO-351 `mutedAt` (the balance at mute time) becomes "until I top up"
     // at the status that balance has now.
@@ -253,7 +272,7 @@ public struct Connection: Codable, Equatable, Identifiable, Sendable {
 
   private enum CodingKeys: String, CodingKey {
     case id, provider, name, credentialRef, lastReading, poolSettings, alertMarks, monitoring
-    case watchedCreditTypes, mutes, mutedAt
+    case watchedCreditTypes, mutes, mutedAt, pendingWarningReviews
   }
 
   // Nothing muted writes no `mutes`, so older state files re-encode unchanged.
@@ -269,6 +288,7 @@ public struct Connection: Codable, Equatable, Identifiable, Sendable {
     try c.encode(alertMarks, forKey: .alertMarks)
     try c.encode(monitoring, forKey: .monitoring)
     try c.encodeIfPresent(watchedCreditTypes, forKey: .watchedCreditTypes)
+    if !pendingWarningReviews.isEmpty { try c.encode(pendingWarningReviews, forKey: .pendingWarningReviews) }
     if !mutes.isEmpty { try c.encode(mutes, forKey: .mutes) }
   }
 }
@@ -279,7 +299,7 @@ public enum Format {
     switch unit {
     case .usd: return value.formatted(.currency(code: "USD").locale(locale))
     case .eur: return value.formatted(.currency(code: "EUR").locale(locale))
-    case .credits: return number(value, locale)
+    case .credits, .requests: return number(value, locale)
     case .minutes: return Copy.minutes(number(value, locale))
     case .gb: return Copy.gigabytes(number(value, locale))
     case .unknown: return number(value, locale)
@@ -300,6 +320,7 @@ public enum Format {
     case .usd: return Copy.unitUSD
     case .eur: return Copy.unitEUR
     case .credits: return Copy.unitCredits
+    case .requests: return Copy.unitRequests
     case .minutes: return Copy.unitMinutes
     case .gb: return Copy.unitGB
     case .unknown: return ""

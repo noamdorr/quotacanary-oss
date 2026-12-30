@@ -22,8 +22,14 @@ private func read(_ step: ScriptedTransport.Step) async -> Result<[PoolBalance],
     #expect(transport.requests.first?.headers["Authorization"] == "Bearer sk-test")
   }
 
-  @Test func missingUsageCountsAsZero() async {
-    #expect(await read(.respond(status: 200, body: #"{"data":{"total_credits":5}}"#)).balance == 5)
+  @Test func requiresFiniteUsageIncludingExplicitZero() async {
+    for value in ["null", "true", #""unknown""#, #""NaN""#, #""Infinity""#, #""1e500""#] {
+      let body = #"{"data":{"total_credits":100,"total_usage":\#(value)}}"#
+      #expect(await read(.respond(status: 200, body: body)).error == .missingField("data.total_usage"))
+    }
+    #expect(await read(.respond(status: 200, body: #"{"data":{"total_credits":5}}"#)).error == .missingField("data.total_usage"))
+    #expect(await read(.respond(status: 200, body: #"{"data":{"total_credits":5,"total_usage":0}}"#)).balance == 5)
+    #expect(await read(.respond(status: 200, body: #"{"data":{"total_credits":"5","total_usage":"4.5"}}"#)).balance == 0.5)
   }
 
   @Test func rejects401AsKeyRejected() async {

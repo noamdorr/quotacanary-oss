@@ -37,6 +37,7 @@ private func decide(_ balance: Double, mark: AlertSeverity = .none, settings: Po
 @MainActor
 private final class AlertHarness {
   let store = InMemoryConnectionStore()
+  let clock = ManualClock(now: t0)
   let center: FakeNotificationCenter
   let credentials = InMemoryCredentialStore()
   let transport = ScriptedTransport([ok])
@@ -47,7 +48,7 @@ private final class AlertHarness {
     center = FakeNotificationCenter(permission: permission)
     try store.save(connections)
     for connection in connections { try credentials.save(alertKey, ref: connection.credentialRef) }
-    service = MonitoringService(credentials: credentials, store: store, transport: transport)
+    service = MonitoringService(credentials: credentials, store: store, transport: transport, now: { [clock] in clock.now })
     try service.restore()
     alerts = AlertEvaluator(service: service, center: center)
   }
@@ -59,14 +60,15 @@ private final class AlertHarness {
     let pool = creditType == "searches" ? searches : verifications
     reading.balances.removeAll { $0.pool.creditType == creditType }
     reading.balances.append(PoolBalance(pool: pool, balance: balance))
-    reading.checkedAt = reading.checkedAt.addingTimeInterval(900)
+    clock.advance(by: 900)
+    reading.checkedAt = clock.now
     all[index].lastReading = reading
     try store.save(all)
     try service.restore()
   }
 
   func relaunch() throws {
-    service = MonitoringService(credentials: credentials, store: store, transport: transport)
+    service = MonitoringService(credentials: credentials, store: store, transport: transport, now: { [clock] in clock.now })
     try service.restore()
     alerts = AlertEvaluator(service: service, center: center)
   }
@@ -477,7 +479,7 @@ private func openRouterConnection(id: String = "or-1", balance: Double = 0) -> C
     await settings.answerPrompt(enable: false)
     #expect(center.requestCalls == 0)
     #expect(settings.permission == .notAsked)
-    #expect(settings.statusLine == Copy.alertsNotAsked)
+    #expect(settings.statusLine == Copy.alertsSkipped)
     #expect(await settings.answerPrompt(enable: true))
     #expect(settings.permission == .allowed)
   }

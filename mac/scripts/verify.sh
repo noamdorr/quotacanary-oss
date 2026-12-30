@@ -50,6 +50,8 @@ else
   done
   # QUO-443: the real app's launch and reopen (first run, then with a connection).
   .build/debug/QuotaCanary --check-launch 0
+  .build/debug/QuotaCanary --check-launch 0 --hide-bird
+  .build/debug/QuotaCanary --check-launch 0 --miss-click
   .build/debug/QuotaCanary --check-launch 1
   .build/debug/QuotaCanary --check-interactions 0
   .build/debug/QuotaCanary --check-interactions 1

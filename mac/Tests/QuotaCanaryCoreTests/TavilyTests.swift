@@ -48,6 +48,13 @@ private func read(_ body: String, status: Int = 200) async -> Result<[PoolBalanc
     #expect(balances.map(\.balance) == [0, 190, 350]) // never summed into one number
   }
 
+  @Test func requiresUsageForFiniteAllowances() async {
+    #expect(await read(#"{"key":{"limit":50,"usage":"unknown"}}"#).error == .missingField("key.usage"))
+    for body in [#"{"account":{"plan_limit":100}}"#, #"{"account":{"paygo_limit":250,"paygo_usage":null}}"#] {
+      #expect(await read(body).error == .missingField("account.plan_limit"))
+    }
+  }
+
   @Test func overspentAllowanceFloorsAtZero() async {
     #expect(await read(#"{"account":{"plan_usage":1200,"plan_limit":1000}}"#).balances == ["plan": 0])
   }

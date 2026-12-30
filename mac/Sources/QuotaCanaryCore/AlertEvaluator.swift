@@ -25,9 +25,14 @@ public final class AlertEvaluator {
   public private(set) var undelivered: [AlertSubject: AlertProblem] = [:]
   /// Every balance delivery attempt, oldest first (tests and diagnostics).
   public private(set) var attempts: [AlertAttempt] = []
-  /// Every monitoring delivery attempt, oldest first (tests).
+  /// Every provider monitoring delivery attempt, oldest first (tests).
   public private(set) var monitoringAttempts: [MonitoringAlertAttempt] = []
 
+  /// The saved defaults are provisional until the connect checklist closes.
+  /// Refreshes and permission changes also pass through this evaluator.
+  public var pendingWatchChoiceID: String?
+
+  @ObservationIgnored weak var monitor: ConnectionMonitor?
   private let service: MonitoringService
   private let center: NotificationCenterLike
   /// Deliveries in progress, so overlapping evaluations never submit the
@@ -57,7 +62,12 @@ public final class AlertEvaluator {
 
   private func observe(_ connections: [Connection]) {
     let next = Self.activeKeys(connections, now: service.currentDate)
-    for key in active.subtracting(next) { generations[key, default: 0] += 1 }
+    for key in active.subtracting(next) {
+      generations[key, default: 0] += 1
+      // A retired pool (e.g. Hunter's request estimates) has no future
+      // evaluation to clear a previous denial or delivery failure.
+      undelivered[.balance(key)] = nil
+    }
     active = next
   }
 
@@ -90,7 +100,6 @@ public final class AlertEvaluator {
     var severity: AlertSeverity
     var generation: Int
     var token: String
-    var content: AlertNotification
   }
 
   /// Decides for every balance of the given local connections, or with nil
@@ -106,10 +115,15 @@ public final class AlertEvaluator {
 
     let permission = await center.status()
     for item in due {
-      guard isCurrent(item) else { continue }
-      let outcome = await handOver(item.content, permission: permission)
+      guard let (connection, row) = current(item), canSubmit(connection, row),
+            AlertSeverity(status: row.status) == item.severity else { continue }
+      // A check may have changed the amount while macOS read permission.
+      let content = AlertContent.make(connection: connection, row: row, severity: item.severity)
+      let outcome = await handOver(content, permission: permission)
       attempts.append(AlertAttempt(key: item.key, severity: item.severity, outcome: outcome))
-      if isCurrent(item) {
+      // A gap after submission leaves the same incident active. Remember
+      // accepted delivery, but never carry it across a recovery or removal.
+      if current(item) != nil {
         record(item.subject, outcome)
         if outcome == .handedToMacOS { markDelivered(item) }
       }
@@ -125,10 +139,10 @@ public final class AlertEvaluator {
     var rearmed: [PoolKey: AlertSeverity] = [:]
     var due: [Due] = []
     for connection in service.connections where ids?.contains(connection.id) ?? true {
+      guard connection.id != pendingWatchChoiceID else { continue }
       for row in connection.poolRows(at: service.currentDate) {
         let mark = connection.alertMark(for: row.key.creditType)
-        let content = { AlertContent.make(connection: connection, row: row, severity: $0) }
-        if let item = decide(row, mark: mark, content: content, rearmed: &rearmed) {
+        if let item = decide(row, mark: mark, rearmed: &rearmed) {
           due.append(item)
         }
       }
@@ -138,8 +152,7 @@ public final class AlertEvaluator {
   }
 
   private func decide(
-    _ row: PoolRow, mark: AlertSeverity,
-    content: (AlertSeverity) -> AlertNotification, rearmed: inout [PoolKey: AlertSeverity]
+    _ row: PoolRow, mark: AlertSeverity, rearmed: inout [PoolKey: AlertSeverity]
   ) -> Due? {
     let decision = AlertDecider.decide(mark: mark, row: row)
     if decision.mark != mark { rearmed[row.key] = decision.mark }
@@ -152,15 +165,31 @@ public final class AlertEvaluator {
     guard !inFlight.contains(token) else { return nil }
     return Due(
       subject: .balance(row.key), key: row.key, severity: severity,
-      generation: generation, token: token, content: content(severity)
+      generation: generation, token: token
     )
   }
 
-  private func isCurrent(_ item: Due) -> Bool {
+  private func current(_ item: Due) -> (Connection, PoolRow)? {
     guard generations[item.key, default: 0] == item.generation,
           let connection = service.connections.first(where: { $0.id == item.key.connectionID }),
-          let row = connection.poolRows(at: service.currentDate).first(where: { $0.key == item.key }) else { return false }
-    return row.alerts
+          let row = connection.poolRows(at: service.currentDate).first(where: { $0.key == item.key }),
+          row.alerts else { return nil }
+    return (connection, row)
+  }
+
+  private func canSubmit(_ connection: Connection, _ row: PoolRow) -> Bool {
+    // A permission change can arrive hours after the last successful read.
+    // Leave the mark untouched until a new reading can confirm the warning.
+    guard connection.id != pendingWatchChoiceID else { return false }
+    if case .checking = monitor?.health[connection.id] { return false }
+    guard let date = connection.lastReading?.checkedAt,
+          service.currentDate.timeIntervalSince(date) <= PollScheduler.minimumInterval(for: connection.provider)
+    else { return false }
+    let shown = BalancesAsShown(
+      local: [connection], health: monitor?.health ?? [:], errors: monitor?.messages ?? [:],
+      lastErrors: monitor?.errors ?? [:]
+    )
+    return shown.health(of: connection, row: row).isTrusted
   }
 
   /// Upward only: a slow low-level success never demotes a newer mark.
@@ -184,6 +213,32 @@ public final class AlertEvaluator {
     tasks.append(Task { [weak self] in
       await self?.deliver(content, kind: kind, id: connection.id, count: countAtDecision)
       self?.inFlight.remove(token)
+    })
+  }
+
+  /// Delivery cannot depend on another successful disk write. The incident
+  /// ID also keeps a delayed completion from muting a later outage.
+  func localCheckFailed(id: String, incident: LocalCheckIncident) {
+    let token = "local|\(id)|\(incident.id)"
+    guard inFlight.insert(token).inserted else { return }
+    tasks.append(Task { [weak self] in
+      guard let self else { return }
+      defer { inFlight.remove(token) }
+      let permission = await center.status()
+      guard let connection = service.connections.first(where: { $0.id == id }),
+            let current = connection.monitoring.localIncident, current.id == incident.id else { return }
+      let content = AlertNotification(
+        id: "quotacanary.monitor.\(id).local", title: AlertContent.title(for: connection),
+        body: current.message, target: NotificationTarget(connectionID: id)
+      )
+      let outcome = await handOver(content, permission: permission)
+      guard var live = service.connections.first(where: { $0.id == id })?.monitoring.localIncident,
+            live.id == incident.id else { return }
+      record(.connection(id), outcome)
+      if outcome == .handedToMacOS {
+        live.sent = true
+        service.updateLocalIncident(id: id, live)
+      }
     })
   }
 

@@ -35,6 +35,128 @@ import Testing
     #expect(model.isAddingInWindow == (surface == .window))
   }
 
+  @Test(arguments: [ConnectSurface.panel, .window])
+  func sharedHunterSkipsTheRequestChecklistAndOnlyAlertsOnce(surface: ConnectSurface) async throws {
+    let reply = Scenarios.Step.respond(status: 200, body:
+      #"{"data":{"requests":{"credits":{"remaining":0.5},"searches":{"remaining":0},"verifications":{"remaining":1}}}}"#)
+    let center = FakeNotificationCenter(permission: .allowed)
+    let model = AppModel(service: Scenarios.syntheticService(hunter: [reply]), system: .preview(notifier: center))
+    model.beginAdding(on: surface)
+    await SnapshotStacks.connect(model, .hunter, keepChoice: true)
+    await model.alerts.settle()
+    #expect(model.watchChoiceID == nil)
+    #expect(!model.showsConnectForm && !model.isAddingInWindow)
+    #expect(model.shown.stackItems().map(\.id.creditType) == ["credits"])
+    #expect(center.delivered.map(\.target?.creditType) == ["credits"])
+  }
+
+  private func separateHunter(_ surface: ConnectSurface, center: FakeNotificationCenter) async -> AppModel {
+    let reply = Scenarios.Step.respond(status: 200, body:
+      #"{"data":{"requests":{"searches":{"available":10000,"used":9920},"verifications":{"available":10000,"used":10}}}}"#)
+    let model = AppModel(service: Scenarios.syntheticService(hunter: [reply, reply, reply]), system: .preview(
+      promptAnswered: false, alertsPromptAnswered: false, notifier: center, updatePromptAnswered: false
+    ))
+    model.beginAdding(on: surface)
+    await SnapshotStacks.connect(model, .hunter, keepChoice: true)
+    await model.notifications.reload()
+    await model.alerts.settle()
+    #expect(model.watchChoiceID != nil)
+    return model
+  }
+
+  @Test(arguments: [ConnectSurface.panel, .window], [true, false])
+  func separateLimitsWaitForTheWatchChoice(surface: ConnectSurface, keepSearches: Bool) async {
+    let center = FakeNotificationCenter(permission: .allowed)
+    let model = await separateHunter(surface, center: center)
+    #expect(center.delivered.isEmpty)
+    await model.refresh()
+    await model.alerts.settle()
+    await model.alerts.evaluate()
+    #expect(center.delivered.isEmpty)
+    #expect(model.alerts.attempts.isEmpty)
+    let watched = keepSearches ? ["searches", "verifications"] : ["verifications"]
+    #expect(model.finishWatchChoice(creditTypes: watched) == nil)
+    await model.alerts.settle()
+    #expect(center.delivered.compactMap(\.target?.creditType) == (keepSearches ? ["searches"] : []))
+    await model.alerts.evaluate()
+    #expect(center.deliverCalls == (keepSearches ? 1 : 0))
+  }
+
+  @Test(arguments: [ConnectSurface.panel, .window])
+  func leavingTheChecklistUsesSavedDefaultsOnlyWhenDismissed(surface: ConnectSurface) async {
+    let center = FakeNotificationCenter(permission: .allowed)
+    let model = await separateHunter(surface, center: center)
+    if surface == .panel {
+      model.panelClosed()
+      await model.alerts.evaluate()
+      #expect(model.watchChoiceID != nil)
+      #expect(center.delivered.isEmpty)
+      model.cancelAdding()
+    } else {
+      model.isAddingInWindow = false
+      model.windowSheetDismissed()
+    }
+    #expect(model.watchChoiceID == nil)
+    await model.alerts.settle()
+    #expect(center.delivered.map(\.target?.creditType) == ["searches"])
+  }
+
+  @Test(arguments: [ConnectSurface.panel, .window])
+  func decliningSetupKeepsManualChecksAndAllowsALaterGrant(surface: ConnectSurface) async {
+    let center = FakeNotificationCenter()
+    let model = await separateHunter(surface, center: center)
+    #expect(model.finishWatchChoice(creditTypes: ["searches"]) == nil)
+    await model.alerts.settle()
+    #expect(model.showsAlertsPrompt)
+    #expect(model.notifications.statusLine == Copy.alertsNotAsked)
+    await model.answerAlertsPrompt(enable: false)
+    #expect(center.requestCalls == 0)
+    #expect(model.notifications.statusLine == Copy.alertsSkipped)
+    #expect(!model.showsAlertsPrompt && model.showsLoginPrompt)
+    model.startAtLogin.answerPrompt(enable: false)
+    #expect(!model.startAtLogin.isOn && model.showsUpdatePrompt)
+    model.updater.answerPrompt(enable: false)
+    #expect(!model.showsUpdatePrompt)
+    await model.refresh()
+    await model.alerts.settle()
+    #expect(model.shown.stackItems().map(\.id.creditType) == ["searches"])
+    #expect(center.delivered.isEmpty)
+    await model.answerAlertsPrompt(enable: true)
+    #expect(model.notifications.statusLine == Copy.alertsAllowed)
+    #expect(center.delivered.map(\.target?.creditType) == ["searches"])
+    await model.sendTestNotification()
+    #expect(model.notifications.testResult?.message == Copy.testHandedToMacOS)
+    #expect(center.delivered.count == 2)
+  }
+
+  @Test(arguments: [ConnectSurface.panel, .window])
+  func returningFromSystemSettingsRechecksTheSavedSelection(surface: ConnectSurface) async {
+    let center = FakeNotificationCenter(permission: .denied)
+    let model = await separateHunter(surface, center: center)
+    #expect(model.finishWatchChoice(creditTypes: ["searches"]) == nil)
+    await model.alerts.settle()
+    #expect(model.notifications.statusLine == Copy.alertsDenied)
+    #expect(!model.showsAlertsPrompt && center.delivered.isEmpty)
+    center.permission = .allowed
+    await model.reloadNotificationPermission()
+    await model.reloadNotificationPermission()
+    #expect(model.notifications.statusLine == Copy.alertsAllowed)
+    #expect(center.delivered.map(\.target?.creditType) == ["searches"])
+    #expect(model.alerts.problem == nil)
+  }
+
+  @Test(arguments: [ConnectSurface.panel, .window])
+  func grantingPermissionDuringSetupStillWaitsForTheChecklist(surface: ConnectSurface) async {
+    let center = FakeNotificationCenter()
+    let model = await separateHunter(surface, center: center)
+    await model.answerAlertsPrompt(enable: true)
+    await model.sendTestNotification()
+    #expect(center.delivered.map(\.id) == ["quotacanary.test"])
+    #expect(model.finishWatchChoice(creditTypes: ["verifications"]) == nil)
+    await model.alerts.settle()
+    #expect(center.delivered.map(\.id) == ["quotacanary.test"])
+  }
+
   @Test func cancellingClosesWhicheverSurfaceWasAdding() async {
     let model = await connectedModel()
     model.beginAdding(on: .window)

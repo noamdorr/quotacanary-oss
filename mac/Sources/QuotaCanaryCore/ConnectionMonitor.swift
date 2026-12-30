@@ -20,8 +20,18 @@ public struct ConnectionMonitoringRecord: Equatable, Sendable {
   /// The failure streak and which incident alerts went out (QUO-133).
   /// Persisted on `Connection.monitoring`, so a relaunch keeps it.
   public var streak: MonitoringState
-  /// The redacted last provider call (QUO-279). In memory.
+  /// The redacted provider call, when relevant to this check (QUO-279).
   public var lastCheck: CheckRecord?
+}
+
+extension Connection {
+  /// A later Keychain, save or remove error concerns the whole connection.
+  /// Those errors don't advance the persisted provider failure streak.
+  func onlyMissingBalances(error: MonitorError?, message: String?) -> Bool {
+    if let error { return error == .provider(provider, .missingWatchedBalance) }
+    return message == nil && hasMissingBalances &&
+      (monitoring.lastCheckMissedBalance || monitoring.consecutiveFailures == 0)
+  }
 }
 
 /// Owns the monitoring records and the only way they change.
@@ -43,10 +53,24 @@ public final class ConnectionMonitor {
   public init(service: MonitoringService, alerts: AlertEvaluator? = nil) {
     self.service = service
     self.alerts = alerts
+    alerts?.monitor = self
     // A connection that is gone (removed or erased) has
     // no record to show; whoever removed it never cleans up here (QUO-311).
     pruning = service.connectionsChanged.sink { [weak self] connections in
       self?.prune(keeping: Set(connections.map(\.id)))
+      // A relaunch may be offline. Restore the reason alongside the cue.
+      for connection in connections where self?.errors[connection.id] == nil {
+        if let incident = connection.monitoring.localIncident {
+          self?.errors[connection.id] = incident.cause.error
+          self?.messages[connection.id] = incident.message
+        }
+      }
+      // A watch edit can resolve partial coverage without a network request.
+      for connection in connections where self?.errors[connection.id] == .provider(connection.provider, .missingWatchedBalance)
+        && !connection.hasMissingBalances && connection.monitoring.consecutiveFailures == 0 {
+        self?.forget(id: connection.id)
+        self?.alerts?.incidentEnded(id: connection.id)
+      }
     }
   }
 
@@ -54,8 +78,26 @@ public final class ConnectionMonitor {
     ConnectionMonitoringRecord(
       health: health[id], error: errors[id], message: messages[id],
       streak: service.connections.first { $0.id == id }?.monitoring ?? MonitoringState(),
-      lastCheck: service.lastChecks[id]
+      // A local error can precede any request. Keep the previous HTTP
+      // result in diagnostics without presenting it as this failure.
+      lastCheck: errors[id].flatMap(LocalCheckIncident.Cause.init) == nil ? service.lastChecks[id] : nil
     )
+  }
+
+  /// Hide the gap on fresh siblings only while that gap is the sole error.
+  public func record(for balance: PresentedBalance) -> ConnectionMonitoringRecord {
+    let connection = balance.connection
+    var record = record(for: connection.id)
+    if !balance.row.missing && connection.onlyMissingBalances(error: record.error, message: record.message) {
+      if case .offline = record.health {
+        record.health = .offline(lastSuccess: connection.lastReading?.checkedAt)
+      } else {
+        record.health = connection.lastReading.map { .ok(lastSuccess: $0.checkedAt) }
+      }
+      record.error = nil
+      record.message = nil
+    }
+    return record
   }
 
   /// The redacted last provider call per connection, for diagnostics.
@@ -66,7 +108,7 @@ public final class ConnectionMonitor {
   /// A finished check of a still-connected connection, as the scheduler
   /// decided it. Shows at once in the panel; an attempted failure counts
   /// toward the streak and may notify; a success ends the incident. Sleep,
-  /// offline, and Keychain or disk trouble neither count nor reset.
+  /// offline and a local outage never advance the provider streak.
   public func checkFinished(id: String, health outcome: ConnectionHealth, error: MonitorError?) {
     update(id, health: outcome, error: error)
     guard let before = service.connections.first(where: { $0.id == id })?.monitoring else { return }
@@ -74,16 +116,27 @@ public final class ConnectionMonitor {
     case .ok:
       alerts?.incidentEnded(id: id)
       try? service.updateMonitoring(id: id, MonitoringState())
+      // A restored reading is only a cache. Evaluate after the check lands,
+      // including when a fixed clock gives both readings the same timestamp.
+      alerts?.schedule([id])
     case .failed(_, attempted: true):
       guard let error, let reason = CheckFailureReason(error) else { return }
       var counted = before
+      counted.lastCheckMissedBalance = reason == .missingWatchedBalance
       counted.consecutiveFailures += 1
       try? service.updateMonitoring(id: id, counted)
       // Decide on what was saved: if the save failed, nothing moved.
       guard let saved = service.connections.first(where: { $0.id == id }) else { return }
       alerts?.checkFailed(saved, reason: reason)
-    case .failed(_, attempted: false), .offline, .checking:
-      return // nothing went to the provider: not counted, not reset
+      if reason == .missingWatchedBalance { alerts?.schedule([id]) }
+    case .failed(_, attempted: false):
+      guard let error, let cause = LocalCheckIncident.Cause(error) else { return }
+      let incident = LocalCheckIncident(cause: cause, previous: before.localIncident)
+      messages[id] = incident.message
+      service.updateLocalIncident(id: id, incident)
+      if incident.stopped && !incident.sent { alerts?.localCheckFailed(id: id, incident: incident) }
+    case .offline, .checking:
+      return
     }
   }
 

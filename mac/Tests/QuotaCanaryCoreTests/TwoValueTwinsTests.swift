@@ -164,9 +164,8 @@ private func read(
     #expect(PredictLeads.creditsPool.label == "Monthly credits")
     #expect(transport.requests.first?.url.absoluteString == "https://predictleads.com/api/v3/api_subscription")
     #expect(transport.requests.first?.headers == ["X-Api-Key": "pl_key", "X-Api-Token": "pl_token"])
-    // A missing `used` reads as nothing used; a missing quota is unexpected.
     let unused = #"{"data":[{"attributes":{"monthly_credits_quota":"250"}}]}"#
-    #expect(try await read(.predictleads, body: unused).0.get().first?.balance == 250)
+    #expect(await read(.predictleads, body: unused).0.error == .missingField("data.attributes.monthly_credits_used"))
     #expect(await read(.predictleads, body: #"{"data":[]}"#).0.error
       == .missingField("data.attributes.monthly_credits_quota"))
   }

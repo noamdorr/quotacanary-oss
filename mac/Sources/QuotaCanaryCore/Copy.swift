@@ -54,7 +54,12 @@ public enum Copy {
   public static let removeButton = "Remove connection"
   public static let quitButton = "Quit QuotaCanary"
   public static let accountWideNote = "Account balance. Per-key limits are not tracked."
-  public static let hunterAllowanceNote = "Monthly allowances. Hunter resets them each billing month."
+  public static let hunterAllowanceNote = "Depending on your plan, searches and verifications share one credit balance or have separate limits."
+  public static let hunterSharedCredits = "Shared credits"
+  public static let hunterReview = "Review warnings"
+  public static let hunterKeepOff = "Keep warnings off"
+  public static let hunterReviewNote =
+    "Warnings paused. Searches and verifications share one balance. Review the credit threshold, turn warnings on and save."
   public static let tavilyScopeNote =
     "Plan and pay-as-you-go are account-wide. API key credits are this key's own cap, shown only when it has one."
   public static let apolloAllowanceNote =
@@ -139,6 +144,7 @@ public enum Copy {
   public static let unitUSD = "USD"
   public static let unitEUR = "EUR"
   public static let unitCredits = "credits"
+  public static let unitRequests = "requests"
   public static let unitMinutes = "minutes"
   public static let unitGB = "GB"
   public static func gigabytes(_ amount: String) -> String { "\(amount) GB" }
@@ -325,8 +331,6 @@ public enum Copy {
   public static let refreshOffline = "Offline. Nothing checked"
   public static let startAtLoginToggle = "Start QuotaCanary at login"
   public static let startAtLoginPromptTitle = "Start at login?"
-  public static let startAtLoginPromptBody =
-    "Checks only run while QuotaCanary is open on an awake, online Mac."
   public static let startAtLoginEnable = "Enable"
   public static let startAtLoginNotNow = "Not now"
   public static let startAtLoginFailed = "macOS would not enable start at login."
@@ -361,6 +365,11 @@ public enum Copy {
   public static let alertsDenied =
     "macOS notifications: off. Turn them on in System Settings > Notifications > QuotaCanary."
   public static let alertsNotAsked = "macOS notifications: not asked yet."
+  public static let alertsSkipped = "You skipped macOS notifications."
+  public static let alertsManage = "Alert settings & test…"
+  public static let loginOn = "Starts at login."
+  public static let loginOff = "Doesn’t start at login."
+  public static let loginPending = "Start at login needs approval."
   public static let alertsUnavailable =
     "macOS notifications aren't available to this copy of the app. Run the bundled QuotaCanary.app."
   public static let alertsTurnOn = "Turn on alerts"
@@ -415,6 +424,9 @@ public enum Copy {
     "\(count) checks in a row failed. The balances above are from the last good check."
   }
   /// Notification bodies. Title is the connection, as for credit alerts.
+  static let monitorKeychain = "Can't read the key. Check Keychain access, then refresh."
+  static let monitorStorage = "Can't save balances. Check free disk space, then refresh."
+  static let monitorMissingKey = "The saved key is missing. Replace it to resume checks."
   public static func monitorFailuresBody(_ count: Int, _ reason: String) -> String {
     "\(count) checks in a row failed: \(reason). Balances shown are from the last good check."
   }
@@ -545,7 +557,6 @@ extension Copy {
   public static let connectionColumn = "Connection"
   public static let selectBalance = "Select a balance"
   public static let noMatchingBalances = "No matching balances"
-  public static func failingChecked(_ relative: String) -> String { "Failing, \(relative)" }
 
   public static let stackTitle = "Your stack"
   public static let stackSearch = "Search connections and balances"
@@ -557,7 +568,6 @@ extension Copy {
   public static let stackAtRisk = "At risk"
   public static let stackFailing = "Failing"
   public static let stackNoMatchesNote = "Try another search or filter."
-  public static let stackEmptyNote = "Add a connection from the menu bar bird to start watching its balances."
   public static let stackThresholds = "Balance warnings"
 }
 
@@ -584,6 +594,8 @@ public extension Copy {
   static let compactRateLimited = "Rate limited"
   static let compactUnreachable = "Unreachable"
   static func compactHTTPStatus(_ code: Int) -> String { "HTTP \(code)" }
+  static let compactMissingBalance = "Missing balance"
+  static let missingBalance = "A watched balance is missing. Open Connection settings to review the balances you watch."
   static let compactInvalidResponse = "Invalid response"
   static let compactProviderError = "Provider error"
   static let compactKeyUnavailable = "Key unavailable"

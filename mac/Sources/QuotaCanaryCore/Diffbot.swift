@@ -70,19 +70,21 @@ public enum Diffbot: HandWrittenProvider {
     return isoDate(y, m + 1, min(day, lastDay))
   }
 
+  private static func dayParts(_ value: String) -> [Int]? {
+    let pieces = value.split(separator: "-", omittingEmptySubsequences: false)
+    guard pieces.count == 3, pieces[0].count == 4, pieces[1].count == 2, pieces[2].count == 2,
+      pieces.allSatisfy({ $0.allSatisfy { $0.isASCII && $0.isNumber } })
+    else { return nil }
+    let parts = pieces.compactMap { Int($0) }
+    guard (1...12).contains(parts[1]), (1...31).contains(parts[2]),
+      anniversary(year: parts[0], month0: parts[1] - 1, day: parts[2]) == value else { return nil }
+    return parts
+  }
+
   /// The start of the billing cycle that contains `today`: the latest monthly
-  /// anniversary of `planStart` on or before today (a day-31 start clamps to
-  /// the month's last day). Both are `YYYY-MM-DD`, so they compare as strings.
-  /// Nil when either is malformed.
+  /// anniversary of `planStart` on or before today, clamped to the month end.
   static func cycleStart(planStart: String, today: String) -> String? {
-    func parts(_ value: String) -> [Int]? {
-      let pieces = value.split(separator: "-", omittingEmptySubsequences: false)
-      guard pieces.count == 3, pieces[0].count == 4, pieces[1].count == 2, pieces[2].count == 2,
-        pieces.allSatisfy({ $0.allSatisfy { $0.isASCII && $0.isNumber } })
-      else { return nil }
-      return pieces.compactMap { Int($0) }
-    }
-    guard let start = parts(planStart), let now = parts(today) else { return nil }
+    guard let start = dayParts(planStart), let now = dayParts(today) else { return nil }
     if planStart >= today { return planStart }
     let thisMonth = anniversary(year: now[0], month0: now[1] - 1, day: start[2])
     return thisMonth <= today ? thisMonth : anniversary(year: now[0], month0: now[1] - 2, day: start[2])
@@ -107,9 +109,15 @@ public enum Diffbot: HandWrittenProvider {
     guard let usage = object?["usage"] as? [Any] else { throw ProviderReadError.missingField("usage") }
     var used = 0.0
     for day in usage {
-      guard let day = day as? [String: Any], let date = day["date"] as? String, date >= start else { continue }
-      used += ProviderJSON.finiteOrNil(day["credits"]) ?? 0
+      guard let day = day as? [String: Any], let date = day["date"] as? String,
+            dayParts(date) != nil else { throw ProviderReadError.missingField("usage.date") }
+      guard date >= start else { continue }
+      guard let credits = ProviderJSON.finiteOrNil(day["credits"]) else {
+        throw ProviderReadError.missingField("usage.credits")
+      }
+      used += credits
     }
+    guard (planCredits - used).isFinite else { throw ProviderReadError.missingField("usage.credits") }
     var pool = creditsPool
     if planCredits > 0 { pool.cap = planCredits }
     return [PoolBalance(pool: pool, balance: planCredits - used)]

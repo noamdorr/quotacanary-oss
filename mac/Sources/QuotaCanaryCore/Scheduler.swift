@@ -298,7 +298,7 @@ public final class PollScheduler {
       }
       guard isDue(connection, trigger: trigger, now: now) else { continue }
       guard reachability.isOnline else {
-        monitor.update(connection.id, health: .offline(lastSuccess: connection.lastReading?.checkedAt))
+        monitor.update(connection.id, health: .offline(lastSuccess: connection.lastGoodCheck))
         continue
       }
       involved.append(launch(connection.id, at: now))
@@ -349,9 +349,11 @@ public final class PollScheduler {
     if case .timedOut = outcome { run.task?.cancel() }
 
     if let connection = service.connections.first(where: { $0.id == id }) {
-      let lastSuccess = connection.lastReading?.checkedAt
+      let lastSuccess = connection.lastGoodCheck
       let result: (health: ConnectionHealth, error: MonitorError?)
       switch outcome {
+      case .success where connection.hasMissingBalances:
+        result = judge(.provider(connection.provider, .missingWatchedBalance), run: run, lastSuccess: lastSuccess)
       case .success:
         result = (lastSuccess.map { .ok(lastSuccess: $0) } ?? .failed(lastSuccess: nil, attempted: true), nil)
       case let .failure(error):
@@ -373,8 +375,9 @@ public final class PollScheduler {
   private func judge(_ error: MonitorError, run: Run, lastSuccess: Date?) -> (ConnectionHealth, MonitorError?) {
     let unreachable: Bool
     if case .provider(_, .unreachable) = error { unreachable = true } else { unreachable = false }
-    // No answer because the Mac slept or went offline mid-check: not the provider's fault.
-    if unreachable, isAsleep || run.epoch != epoch || !reachability.isOnline {
+    // Sleep or disconnection mid-check advances neither failure count.
+    if unreachable || LocalCheckIncident.Cause(error) != nil,
+       isAsleep || run.epoch != epoch || !reachability.isOnline {
       return (.offline(lastSuccess: lastSuccess), nil)
     }
     let attempted: Bool
@@ -384,7 +387,7 @@ public final class PollScheduler {
 
   private func markOffline() {
     for connection in service.connections where runs[connection.id] == nil {
-      monitor.update(connection.id, health: .offline(lastSuccess: connection.lastReading?.checkedAt))
+      monitor.update(connection.id, health: .offline(lastSuccess: connection.lastGoodCheck))
     }
   }
 

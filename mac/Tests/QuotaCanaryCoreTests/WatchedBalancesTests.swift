@@ -98,6 +98,52 @@ private func connected(_ provider: ProviderID = .apollo, body: String = apolloWi
     #expect(connection.poolRows.map(\.key.creditType) == core)
   }
 
+  @Test @MainActor func aNewlyUnlimitedKeyRemainsManageableWithoutAnOutage() async throws {
+    let capped = #"{"key":{"limit":500,"usage":20},"account":{"plan_usage":2,"plan_limit":1000}}"#
+    let unlimited = #"{"key":{"limit":null,"usage":20},"account":{"plan_usage":2,"plan_limit":1000}}"#
+    let service = MonitoringService(
+      credentials: InMemoryCredentialStore(), store: InMemoryConnectionStore(),
+      transport: ScriptedTransport([.respond(status: 200, body: capped), .respond(status: 200, body: unlimited)])
+    )
+    let c = try await service.connect(provider: .tavily, key: secret)
+    try service.updateWatched(id: c.id, creditTypes: ["key"])
+    let changed = try await service.refresh(id: c.id)
+    #expect(!changed.hasMissingBalances)
+    #expect(changed.poolRows.map(\.status) == [.unknown])
+    #expect(WatchedBalances.offersChoice(changed))
+    #expect(BalancesAsShown(local: [changed]).stackItems().count == 1)
+  }
+
+  @Test @MainActor func aPreviouslyLostProjectStillHasASelectableRowWithoutAnInventedAmountOrDate() throws {
+    let json = #"""
+    {"id":"d","provider":"deepgram","name":"Work","credentialRef":"d","watchedCreditTypes":["project:a"],
+     "lastReading":{"checkedAt":1234,"balances":[{"pool":{"creditType":"project:b","label":"B","unit":"usd"},"balance":41}]}}
+    """#
+    let saved = try JSONDecoder().decode(Connection.self, from: Data(json.utf8))
+    let shown = BalancesAsShown(local: [saved])
+    let item = try #require(shown.stackItems().first)
+    #expect(item.id.creditType == "project:a")
+    #expect(item.row.balance == nil)
+    #expect(shown.health(of: item) == .checkFailed(lastGood: nil))
+    #expect(shown.freshness(isBusy: false) == .noGoodCheckYet)
+    #expect(WatchedBalances.offersChoice(saved))
+    #expect(saved.hiddenPoolRows.map(\.key.creditType) == ["project:b"])
+
+    let store = InMemoryConnectionStore()
+    try store.save([saved])
+    let service = MonitoringService(
+      credentials: InMemoryCredentialStore(), store: store, transport: ScriptedTransport([])
+    )
+    try service.restore()
+    try service.updateWatched(id: saved.id, creditTypes: ["project:a", "project:b"])
+    var both = try #require(try store.load().first)
+    #expect(both.watchedCreditTypes == nil)
+    let sibling = try #require(both.lastReading?.balances.first)
+    both.lastReading = try both.nextReading(ProviderReply(balances: [sibling]), at: t0)
+    #expect(both.poolRows.filter(\.missing).map(\.key.creditType) == ["project:a"])
+    #expect(both.lastGoodCheck == nil)
+  }
+
   @Test func aStateFileFromBeforeWatchingWatchesEverything() throws {
     let json = #"{"id":"a","provider":"apollo","name":"Apollo","credentialRef":"a"}"#
     let connection = try JSONDecoder().decode(Connection.self, from: Data(json.utf8))
